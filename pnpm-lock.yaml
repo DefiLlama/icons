@@ -170,8 +170,8 @@ importers:
         specifier: 3.335.0
         version: 3.335.0
       '@defillama/sdk':
-        specifier: 5.0.254
-        version: 5.0.254(@opentelemetry/api@1.10.0)(debug@4.4.3)(typescript@5.0.4)
+        specifier: 5.0.255
+        version: 5.0.255(@opentelemetry/api@1.10.0)(debug@4.4.3)(typescript@5.0.4)
       '@sentry/node':
         specifier: 7.53.1
         version: 7.53.1
@@ -614,8 +614,8 @@ packages:
     resolution: {integrity: sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ==}
     engines: {node: '>=18.0.0'}
 
-  '@defillama/sdk@5.0.254':
-    resolution: {integrity: sha512-lzKuN27giTCEYIjQSY0piAWUj+kbip2EIMxyFWqsZU0eiWtiVe204D5+GFUuMRJL9QfuPkSkFCp5FXJS4vktDw==}
+  '@defillama/sdk@5.0.255':
+    resolution: {integrity: sha512-A7xUw4yZglEHOrRcNBV2ywrbD6mKJqY02JbOE0j3Vv5qjywag2RTWH3h/mh3mBLjo3G03aDUYA5X9Y9GCzBbaA==}
     peerDependencies:
       '@solana/web3.js': '>=1.73.0'
     peerDependenciesMeta:
@@ -2286,7 +2286,7 @@ snapshots:
 
   '@aws/lambda-invoke-store@0.3.0': {}
 
-  '@defillama/sdk@5.0.254(@opentelemetry/api@1.10.0)(debug@4.4.3)(typescript@5.0.4)':
+  '@defillama/sdk@5.0.255(@opentelemetry/api@1.10.0)(debug@4.4.3)(typescript@5.0.4)':
     dependencies:
       '@aws-sdk/client-s3': 3.1155.0
       '@elastic/elasticsearch': 8.19.2
