@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import { isAuthorizedAdmin } from "../../utils/admin-auth";
 import { doesFileExistInS3, saveFileToS3 } from "../../utils/s3-client";
 import { getTokenList } from "../token-list";
-import { fetchBufferWithTimeout } from "../../utils/async-timeout";
+import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "../../utils/async-timeout";
 
 const TOKEN_IMAGE_FETCH_TIMEOUT_MS = 8000;
 
@@ -48,15 +48,23 @@ export default async (req: Request, res: Response) => {
   }
 };
 
+const COINGECKO_ASSETS_HOST = "assets.coingecko.com";
+
 const fetchAndSaveTokenImage = async (key: string, imgUrl: string): Promise<"saved" | "failed" | "skipped"> => {
-  if (!imgUrl.startsWith("https://assets.coingecko.com")) return "skipped";
+  const parsedUrl = parsePublicHttpsUrl(imgUrl);
+  if (!parsedUrl || parsedUrl.hostname.toLowerCase() !== COINGECKO_ASSETS_HOST) {
+    return "skipped";
+  }
 
   const exists = await doesFileExistInS3(key);
   if (exists) return "skipped";
 
   let tokenImage: Awaited<ReturnType<typeof fetchBufferWithTimeout>>;
   try {
-    tokenImage = await fetchBufferWithTimeout(imgUrl.replace("/thumb/", "/large/"), TOKEN_IMAGE_FETCH_TIMEOUT_MS);
+    tokenImage = await fetchBufferWithTimeout(
+      parsedUrl.toString().replace("/thumb/", "/large/"),
+      TOKEN_IMAGE_FETCH_TIMEOUT_MS,
+    );
   } catch (error) {
     console.error(`[error] [fetch-and-store-tokens] fetch failed for ${imgUrl}`, error);
     return "failed";

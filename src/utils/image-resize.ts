@@ -8,7 +8,7 @@ import sharp from "sharp";
 import { getCache, setCache, sluggify } from "./cache-client";
 import { MAX_AGE_1_YEAR, MAX_AGE_10_MINUTES, MAX_AGE_4_HOURS } from "./cache-control-helper";
 import type { Request, Response } from "express";
-import { fetchBufferWithTimeout } from "./async-timeout";
+import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "./async-timeout";
 
 // Resize outputs are cached in Redis and Cloudflare CDN; disabling libvips's internal cache
 // and capping concurrency prevents glibc malloc arena retention under concurrent traffic.
@@ -482,34 +482,16 @@ export function findAssetPath(src: string, assetsRoot: string): string | null {
   return index.byBaseName.get(src.toLowerCase()) ?? index.byFileName.get(src) ?? null;
 }
 
-const isBlockedRemoteHost = (hostname: string) => {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "0.0.0.0" ||
-    host === "::1" ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("169.254.") ||
-    host.startsWith("192.168.") ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    host.startsWith("fe80:")
-  );
-};
-
 export const fetchRemoteImageBuffer = async (src: string): Promise<{ buffer: Buffer; format: string } | null> => {
   try {
-    const parsedUrl = new URL(src);
-    if (parsedUrl.protocol !== "https:" || isBlockedRemoteHost(parsedUrl.hostname)) {
+    const parsedUrl = parsePublicHttpsUrl(src);
+    if (!parsedUrl) {
       return null;
     }
     if (blacklistedDomains.some((domain) => parsedUrl.hostname.toLowerCase().includes(domain.toLowerCase()))) {
       return null;
     }
-    const url = src.replace("/thumb/", "/large/");
+    const url = parsedUrl.toString().replace("/thumb/", "/large/");
     const { buffer, contentType, ok, status, responseUrl } = await fetchBufferWithTimeout(url, IMAGE_FETCH_TIMEOUT_MS);
     if (!ok || !contentType?.startsWith("image")) {
       console.error(`[error] [getImage] invalid response ${status} ${contentType ?? "unknown"} ${responseUrl}`);

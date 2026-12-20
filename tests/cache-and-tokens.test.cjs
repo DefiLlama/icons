@@ -95,7 +95,11 @@ test("cache-client encodes binary with default TTL, decodes legacy JSON+base64, 
     }
   }
 
-  const asyncTimeout = loadTs("src/utils/async-timeout.ts", {});
+  const asyncTimeout = loadTs("src/utils/async-timeout.ts", {
+    dns: require("dns"),
+    https: require("https"),
+    net: require("net"),
+  });
   const cacheClient = loadTs("src/utils/cache-client.ts", {
     dotenv: { config() {} },
     ioredis: MockRedis,
@@ -367,6 +371,11 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
   let saveShouldSucceed = true;
   let fetchMode = "ok";
   const getTokenListCalls = [];
+  const realAsyncTimeout = loadTs("src/utils/async-timeout.ts", {
+    dns: require("dns"),
+    https: require("https"),
+    net: require("net"),
+  });
   const handler = loadTs(
     "src/routes/icons/fetch-and-store-tokens.ts",
     {
@@ -383,6 +392,7 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
               1: {
                 "0xabc": "https://assets.coingecko.com/coins/images/1/thumb/a.png",
                 "0xext": "https://example.com/other.png",
+                "0xspoof": "https://assets.coingecko.com.evil.com/coins/images/9/thumb/z.png",
               },
             },
             gecko: {
@@ -393,6 +403,7 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
         },
       },
       "../../utils/async-timeout": {
+        parsePublicHttpsUrl: realAsyncTimeout.parsePublicHttpsUrl,
         fetchBufferWithTimeout: async (url) => {
           if (fetchMode === "mixed") {
             if (url.includes("/1/")) throw new Error("network timeout");
@@ -421,11 +432,11 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
 
   const authReq = { headers: { authorization: "Llama secret" } };
 
-  // Success path: non-CoinGecko URL is skipped, 3 CoinGecko images saved, requests awaitRefresh: true.
+  // Success path: non-CoinGecko and spoofed-prefix URLs are skipped, 3 CoinGecko images saved, requests awaitRefresh: true.
   const okRes = makeMockRes();
   await handler(authReq, okRes);
   assert.equal(okRes.statusCode, 200);
-  assert.deepEqual({ ...okRes.body }, { processed: 4, saved: 3, failed: 0 });
+  assert.deepEqual({ ...okRes.body }, { processed: 5, saved: 3, failed: 0 });
   assert.equal(getTokenListCalls[0].awaitRefresh, true);
 
   // S3 write failures return 500 with failure count.
@@ -433,7 +444,7 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
   const s3FailRes = makeMockRes();
   await handler(authReq, s3FailRes);
   assert.equal(s3FailRes.statusCode, 500);
-  assert.deepEqual({ ...s3FailRes.body }, { processed: 4, saved: 0, failed: 3 });
+  assert.deepEqual({ ...s3FailRes.body }, { processed: 5, saved: 0, failed: 3 });
 
   // Network exception + HTTP 429 count as individual failures and batch continues to save coinB.
   saveShouldSucceed = true;
@@ -441,14 +452,14 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
   const mixedRes = makeMockRes();
   await handler(authReq, mixedRes);
   assert.equal(mixedRes.statusCode, 500);
-  assert.deepEqual({ ...mixedRes.body }, { processed: 4, saved: 1, failed: 2 });
+  assert.deepEqual({ ...mixedRes.body }, { processed: 5, saved: 1, failed: 2 });
 
   // Opposite edge: 200 non-image content types remain skipped (200 with 0 failures).
   fetchMode = "non-image";
   const nonImageRes = makeMockRes();
   await handler(authReq, nonImageRes);
   assert.equal(nonImageRes.statusCode, 200);
-  assert.deepEqual({ ...nonImageRes.body }, { processed: 4, saved: 0, failed: 0 });
+  assert.deepEqual({ ...nonImageRes.body }, { processed: 5, saved: 0, failed: 0 });
 });
 
 test("gecko and chain token routes hit Redis cache, honor platform/local tags, and coalesce misses", async () => {
@@ -765,70 +776,128 @@ test("trusted local protocol assets over 25M pixels resize cleanly while oversiz
   assert.equal(await imageResize.isImage(oversizedBuf), false);
 });
 
-test("fetchBufferWithTimeout enforces maxBytes for both content-length and streamed bodies", async () => {
-  let mockResponse;
-  const asyncTimeout = loadTs("src/utils/async-timeout.ts", {}, { fetch: async () => mockResponse });
+test("fetchBufferWithTimeout enforces maxBytes, connection-time DNS public IPs, and redirect validation", async () => {
+  const { EventEmitter } = require("events");
+  const net = require("net");
+  let dnsResults = new Map([
+    ["example.com", [{ address: "93.184.216.34", family: 4 }]],
+    ["fdusd.org", [{ address: "104.21.10.20", family: 4 }]],
+    ["fc.example.com", [{ address: "2606:4700::6815:a14", family: 6 }]],
+    ["rebind.example.com", [{ address: "169.254.169.254", family: 4 }]],
+    ["ula6.example.com", [{ address: "fd12:3456::1", family: 6 }]],
+  ]);
+  const requestedUrls = [];
+  let mockHandler;
 
-  // Oversized via Content-Length header.
-  let cancelled = false;
-  mockResponse = {
-    ok: true,
-    status: 200,
-    url: "https://example.com/huge.png",
-    headers: new Headers({ "content-type": "image/png", "content-length": "2048" }),
-    body: {
-      cancel: async () => {
-        cancelled = true;
+  const mockHttps = {
+    Agent: class MockAgent {},
+    request(url, options, cb) {
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      req.end = () => {
+        const hostname = url.hostname.replace(/^\[|\]$/g, "");
+        options.lookup(hostname, { all: true }, (lookupErr) => {
+          if (lookupErr) {
+            req.emit("error", lookupErr);
+            return;
+          }
+          requestedUrls.push(url.toString());
+          const spec = mockHandler(url.toString());
+          const res = new EventEmitter();
+          res.statusCode = spec.status ?? 200;
+          res.headers = spec.headers ?? {};
+          res.resume = () => {};
+          res.destroy = () => {
+            spec.destroyed = true;
+          };
+          cb(res);
+          if (spec.chunks) {
+            queueMicrotask(() => {
+              for (const chunk of spec.chunks) {
+                if (req.destroyed) return;
+                res.emit("data", chunk);
+              }
+              if (!req.destroyed) res.emit("end");
+            });
+          }
+        });
+      };
+      return req;
+    },
+  };
+
+  const asyncTimeout = loadTs("src/utils/async-timeout.ts", {
+    dns: {
+      lookup(hostname, _opts, cb) {
+        const addrs = dnsResults.get(hostname);
+        if (!addrs) return cb(new Error(`NXDOMAIN ${hostname}`));
+        cb(null, addrs);
       },
     },
+    https: mockHttps,
+    net,
+  });
+
+  // Valid public domains starting with fc / fd are NOT falsely rejected by IPv6 rules.
+  mockHandler = () => ({ status: 200, headers: { "content-type": "image/png" }, chunks: [Buffer.from([1, 2, 3])] });
+  const fdRes = await asyncTimeout.fetchBufferWithTimeout("https://fdusd.org/logo.png", 1000, 1024);
+  assert.equal(fdRes.ok, true);
+  const fcRes = await asyncTimeout.fetchBufferWithTimeout("https://fc.example.com/logo.png", 1000, 1024);
+  assert.equal(fcRes.ok, true);
+
+  // Oversized via Content-Length header.
+  let clSpec;
+  mockHandler = () => {
+    clSpec = { status: 200, headers: { "content-type": "image/png", "content-length": "2048" }, destroyed: false };
+    return clSpec;
   };
   const headerReject = await asyncTimeout.fetchBufferWithTimeout("https://example.com/huge.png", 1000, 1024);
   assert.equal(headerReject.ok, false);
   assert.equal(headerReject.status, 413);
-  assert.equal(cancelled, true);
+  assert.equal(clSpec.destroyed, true);
 
   // Oversized via streamed chunks without Content-Length.
-  const chunks = [new Uint8Array(600), new Uint8Array(600)];
-  let i = 0;
-  let readerCancelled = false;
-  mockResponse = {
-    ok: true,
+  mockHandler = () => ({
     status: 200,
-    url: "https://example.com/stream.png",
-    headers: new Headers({ "content-type": "image/png" }),
-    body: {
-      getReader: () => ({
-        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
-        cancel: async () => {
-          readerCancelled = true;
-        },
-      }),
-    },
-  };
+    headers: { "content-type": "image/png" },
+    chunks: [Buffer.alloc(600), Buffer.alloc(600)],
+  });
   const streamReject = await asyncTimeout.fetchBufferWithTimeout("https://example.com/stream.png", 1000, 1024);
   assert.equal(streamReject.ok, false);
   assert.equal(streamReject.status, 413);
-  assert.equal(readerCancelled, true);
 
-  // Opposite edge: response within limit succeeds with concatenated bytes.
-  const okChunks = [Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5])];
-  let j = 0;
-  mockResponse = {
-    ok: true,
-    status: 200,
-    url: "https://example.com/ok.png",
-    headers: new Headers({ "content-type": "image/png" }),
-    body: {
-      getReader: () => ({
-        read: async () => (j < okChunks.length ? { done: false, value: okChunks[j++] } : { done: true }),
-        cancel: async () => {},
-      }),
-    },
+  // Domain whose DNS resolves to cloud metadata or IPv6 ULA is rejected at connection time.
+  await assert.rejects(() => asyncTimeout.fetchBufferWithTimeout("https://rebind.example.com/a.png", 1000, 1024), /Blocked non-public address/);
+  await assert.rejects(() => asyncTimeout.fetchBufferWithTimeout("https://ula6.example.com/a.png", 1000, 1024), /Blocked non-public address/);
+
+  // Redirect to private/plaintext/malformed target is blocked; redirect to valid public HTTPS succeeds.
+  mockHandler = (url) => {
+    if (url.includes("/to-private")) return { status: 302, headers: { location: "http://169.254.169.254/latest" } };
+    if (url.includes("/to-ipv4-mapped")) return { status: 302, headers: { location: "https://[::ffff:127.0.0.1]/secret" } };
+    if (url.includes("/to-nat64")) return { status: 302, headers: { location: "https://[64:ff9b::169.254.169.254]/latest" } };
+    if (url.includes("/to-malformed")) return { status: 302, headers: { location: "http://[" } };
+    if (url.includes("/to-public")) return { status: 302, headers: { location: "https://fdusd.org/final.png" } };
+    return { status: 200, headers: { "content-type": "image/png" }, chunks: [Buffer.from([4, 5])] };
   };
-  const okResult = await asyncTimeout.fetchBufferWithTimeout("https://example.com/ok.png", 1000, 1024);
-  assert.equal(okResult.ok, true);
-  assert.equal(okResult.status, 200);
-  assert.deepEqual(okResult.buffer, Buffer.from([1, 2, 3, 4, 5]));
+  const redirPrivate = await asyncTimeout.fetchBufferWithTimeout("https://example.com/to-private", 1000, 1024);
+  assert.equal(redirPrivate.ok, false);
+  assert.equal(redirPrivate.status, 400);
+  const redirMapped = await asyncTimeout.fetchBufferWithTimeout("https://example.com/to-ipv4-mapped", 1000, 1024);
+  assert.equal(redirMapped.ok, false);
+  assert.equal(redirMapped.status, 400);
+  const redirNat64 = await asyncTimeout.fetchBufferWithTimeout("https://example.com/to-nat64", 1000, 1024);
+  assert.equal(redirNat64.ok, false);
+  assert.equal(redirNat64.status, 400);
+  const redirMalformed = await asyncTimeout.fetchBufferWithTimeout("https://example.com/to-malformed", 1000, 1024);
+  assert.equal(redirMalformed.ok, false);
+  assert.equal(redirMalformed.status, 400);
+  const redirOk = await asyncTimeout.fetchBufferWithTimeout("https://example.com/to-public", 1000, 1024);
+  assert.equal(redirOk.ok, true);
+  assert.equal(redirOk.responseUrl, "https://fdusd.org/final.png");
+  assert.deepEqual(redirOk.buffer, Buffer.from([4, 5]));
 });
 
 test("original cleanup verifies formats, bounds S3 concurrency, handles disappeared keys, and drains workers on Redis failure", async () => {
@@ -1006,6 +1075,11 @@ test("security hardening blocks Host header key hijack, missing ADMIN_AUTH bypas
 
   // 2. Host header injection and protocol-relative URLs cannot hijack cache keys; remote fetch blocks http:// and private IPs.
   const fetchedUrls = [];
+  const asyncTimeoutForResize = loadTs("src/utils/async-timeout.ts", {
+    dns: require("dns"),
+    https: require("https"),
+    net: require("net"),
+  });
   const imageResize = loadTs("src/utils/image-resize.ts", {
     dotenv: { config() {} },
     fs: { existsSync: () => false, readdirSync: () => [], readFileSync: () => "{}" },
@@ -1034,6 +1108,7 @@ test("security hardening blocks Host header key hijack, missing ADMIN_AUTH bypas
       MAX_AGE_4_HOURS: "public, max-age=14400",
     },
     "./async-timeout": {
+      parsePublicHttpsUrl: asyncTimeoutForResize.parsePublicHttpsUrl,
       fetchBufferWithTimeout: async (url) => {
         fetchedUrls.push(url);
         return { buffer: Buffer.from("png"), contentType: "image/png", responseUrl: url, ok: true, status: 200 };
@@ -1057,22 +1132,29 @@ test("security hardening blocks Host header key hijack, missing ADMIN_AUTH bypas
   await imageResize.handleImageResize(makeMockReq("/icons/protocols/..", { category: "protocols", name: ".." }), dotDotRes);
   assert.equal(dotDotRes.statusCode, 400);
 
-  // Remote image fetches reject plaintext http:// and private/loopback/metadata hosts, but allow public https://.
+  // Remote image fetches reject plaintext http:// and private/loopback/metadata/CGNAT/IPv4-mapped hosts,
+  // but allow valid public https:// domains including fc*/fd* names.
   for (const blocked of [
     "http://assets.coingecko.com/logo.png",
     "https://127.0.0.1/logo.png",
+    "https://100.64.0.1/cgnat.png",
     "https://localhost/logo.png",
+    "https://localhost./logo.png",
     "https://169.254.169.254/latest/meta-data",
     "https://10.0.0.1/internal.png",
     "https://192.168.1.1/logo.png",
     "https://[::1]/logo.png",
+    "https://[::ffff:127.0.0.1]/logo.png",
+    "https://[fc00::1]/logo.png",
   ]) {
     assert.equal(await imageResize.fetchRemoteImageBuffer(blocked), null, `expected ${blocked} to be rejected`);
   }
   assert.equal(fetchedUrls.length, 0);
   const okRemote = await imageResize.fetchRemoteImageBuffer("https://assets.coingecko.com/coins/1/thumb/a.png");
   assert.ok(okRemote);
-  assert.deepEqual(fetchedUrls, ["https://assets.coingecko.com/coins/1/large/a.png"]);
+  const okFdDomain = await imageResize.fetchRemoteImageBuffer("https://fdusd.org/logo.png");
+  assert.ok(okFdDomain);
+  assert.deepEqual(fetchedUrls, ["https://assets.coingecko.com/coins/1/large/a.png", "https://fdusd.org/logo.png"]);
 
   // 3. Token routes reject non-numeric chainId, traversal tokenAddress, and . / .. geckoIds before touching S3 or Redis.
   let s3Touched = 0;
