@@ -3,7 +3,7 @@ config();
 
 import { existsSync, readdirSync, readFileSync } from "fs";
 import path from "path";
-import type { FitEnum } from "sharp";
+import type { FitEnum, Sharp } from "sharp";
 import sharp from "sharp";
 import { getCache, setCache, sluggify } from "./cache-client";
 import { MAX_AGE_1_YEAR, MAX_AGE_10_MINUTES, MAX_AGE_4_HOURS } from "./cache-control-helper";
@@ -104,7 +104,7 @@ export const resizeImageBuffer = async (params: ResizeParams, buffer: Buffer) =>
   };
 };
 
-export const resizeImage = async (params: ResizeParams, image: sharp.Sharp) => {
+export const resizeImage = async (params: ResizeParams, image: Sharp) => {
   const { width, height, fit, format } = params;
   // determine if the image is a gif
   const isGIF = (await image.metadata()).format === "gif";
@@ -429,44 +429,6 @@ export const handleImageResize = async (req: Request, res: Response) => {
       .status(500)
       .set({ "Cache-Control": MAX_AGE_10_MINUTES, "CDN-Cache-Control": MAX_AGE_10_MINUTES })
       .send("ERROR");
-  }
-};
-
-// cacheKey includes both the path and query params
-export const getResizeImageResponse = async (cacheKey: string, params: ResizeParams, buffer: Buffer) => {
-  try {
-    const cacheObject = await getCache(cacheKey);
-    if (cacheObject) {
-      return new Response(cacheObject.Body, {
-        headers: {
-          "Content-Type": cacheObject.ContentType,
-          "Cache-Control": MAX_AGE_1_YEAR,
-          "CDN-Cache-Control": MAX_AGE_1_YEAR,
-        },
-        status: 200,
-      });
-    }
-
-    const { payload, contentType } = await resizeImageBuffer(params, buffer);
-    await setCache({ Key: cacheKey, Body: payload, ContentType: contentType });
-    return new Response(payload, {
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": MAX_AGE_1_YEAR,
-        "CDN-Cache-Control": MAX_AGE_1_YEAR,
-      },
-      status: 200,
-    });
-  } catch (error) {
-    console.error(`[error] [getResizeImageResponse] ${cacheKey} ${JSON.stringify(params)}`);
-    console.error(error);
-    return new Response(`ERROR`, {
-      headers: {
-        "Cache-Control": MAX_AGE_10_MINUTES,
-        "CDN-Cache-Control": MAX_AGE_10_MINUTES,
-      },
-      status: 500,
-    });
   }
 };
 

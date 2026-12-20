@@ -33,11 +33,12 @@ answers 404. Purge `/icons/rwa-assets/<slug>` after changing an entry, because r
 
 ## Token catalog
 
-Token icons read `tokenlist/coingecko-catalog-v2.json` through SDK cache. The
+Token icons read `zlib-1.0/tokenlist/coingecko-catalog-v2.json` directly. The
 schema 2 catalog provides names, logo URLs, and contract/platform mappings keyed
-by CoinGecko ID. Without R2 credentials the SDK reads the public dataset URL;
+by CoinGecko ID. Without R2 credentials (`R2_CONFIG` or `R2_ENDPOINT` /
+`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`) it reads the public dataset URL;
 configure R2 credentials before startup for direct reads. No `logos.json` or
 `all.json` fallback is used.
 Local icons and existing image caches retain their current precedence.
 
-Verify catalog mappings with `node --test tests/token-catalog.test.cjs`.
+Verify with `npm test` (or `node --test tests/*.test.cjs`).

@@ -95,8 +95,6 @@ test("cache-client encodes binary with default TTL, decodes legacy JSON+base64, 
     dotenv: { config() {} },
     ioredis: MockRedis,
     "./s3-client": {
-      saveFileToS3: async () => true,
-      getFileFromS3: async () => null,
       deleteFileFromS3: async () => true,
     },
     "./async-timeout": asyncTimeout,
@@ -276,7 +274,6 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
         },
       },
       "../utils/cache-control-helper": {
-        forEveryIntervalOf: () => "public, max-age=3600",
         ttlForEveryIntervalOf: () => 3600,
       },
       "../utils/async-timeout": {
@@ -334,6 +331,7 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
 test("gecko and chain token routes hit Redis cache, honor platform/local tags, and coalesce misses", async () => {
   const redisStore = new Map();
   let s3Reads = 0;
+  let s3Writes = [];
   let resizeBufferCalls = 0;
   let resizeImageCalls = 0;
   let remoteFetches = 0;
@@ -386,12 +384,17 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
         redisStore.set(payload.Key, payload);
         return true;
       },
-      getFileFromS3OrCacheBuffer: async (key) => {
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async (key) => {
         s3Reads++;
-        if (key === "token/1/0xabc") return Buffer.from("raw-platform-s3");
+        if (key === "token/1/0xabc") return { Body: Buffer.from("raw-platform-s3"), ContentType: "image/png" };
         return null;
       },
-      saveFileToS3AndCache: async () => true,
+      saveFileToS3: async (payload) => {
+        s3Writes.push(payload.Key);
+        return true;
+      },
     },
     "../../utils/cache-control-helper": {
       MAX_AGE_1_YEAR: "public, max-age=31536000",
@@ -449,6 +452,8 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
   );
   assert.equal(remoteFetches, 1);
   assert.equal(resizeBufferCalls, 2);
+  assert.deepEqual(s3Writes, ["token/gecko/gecko-only"]);
+  assert.equal(redisStore.has("token/gecko/gecko-only"), false, "raw HD token image must not be stored in Redis");
   for (const res of concurrentResponses) {
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.toString(), "resized:remote:https://example.com/gecko-only.png");
@@ -507,8 +512,10 @@ test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platf
         redisStore.set(payload.Key, payload);
         return true;
       },
-      getFileFromS3OrCacheBuffer: async () => null,
-      saveFileToS3AndCache: async () => true,
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async () => null,
+      saveFileToS3: async () => true,
     },
     "../../utils/cache-control-helper": {
       MAX_AGE_1_YEAR: "public, max-age=31536000",

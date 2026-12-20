@@ -9,7 +9,8 @@ import {
   resizeImage,
   resizeImageBuffer,
 } from "../../utils/image-resize";
-import { getCache, getFileFromS3OrCacheBuffer, saveFileToS3AndCache, setCache } from "../../utils/cache-client";
+import { getCache, setCache } from "../../utils/cache-client";
+import { getFileFromS3, saveFileToS3 } from "../../utils/s3-client";
 import { Request, Response } from "express";
 import { MAX_AGE_1_YEAR, MAX_AGE_10_MINUTES, MAX_AGE_4_HOURS } from "../../utils/cache-control-helper";
 import { TokenList, getTokenList } from "../token-list";
@@ -62,43 +63,6 @@ const chainIconUrls: { [chainId: number]: string } = {
   9745: 'plasma',
   4217: 'tempo',
 };
-
-export const trustWalletChainsMap: { [chainId: number]: string } = {
-  1: "ethereum",
-  56: "smartchain",
-  137: "polygon",
-  10: "optimism",
-  42161: "arbitrum",
-  43114: "avalanchec",
-  100: "xdai",
-  250: "fantom",
-  // 8217: "klaytn",
-  1313161554: "aurora",
-  42220: "celo",
-  25: "cronos",
-  // 2000: "dogechain",
-  // 1285: "moonriver",
-  // 199: "bttc",
-  42262: "oasis",
-  // 106: "velas",
-  128: "heco",
-  1666600000: "harmony",
-  // 288: "boba",
-  66: "okexchain",
-  // 122: "fuse",
-  1284: "moonbeam",
-  8453: "base",
-  81457: "blast",
-  146: "sonic",
-  98866: "plume-mainnet",
-  // 130: "unichain",
-  4326: 'megaeth',
-  143: 'monad',
-  // 57073: 'ink',
-  // 480: 'worldchain',
-  9745: 'plasma',
-  4217: 'tempo',
-} as const;
 
 const blacklistedTokens = ["0x2338a5d62E9A766289934e8d2e83a443e8065b83"].map((token) => token.toLowerCase());
 
@@ -236,9 +200,9 @@ const getS3TokenImage = async (chainId: string, tokenAddress: string) => {
   const tokenAddresses = Array.from(new Set([tokenAddress, normalizedTokenAddress]));
 
   for (const address of tokenAddresses) {
-    const buffer = await getFileFromS3OrCacheBuffer(`token/${chainId}/${address}`);
-    if (buffer) {
-      return buffer;
+    const file = await getFileFromS3(`token/${chainId}/${address}`);
+    if (file) {
+      return file.Body;
     }
   }
 
@@ -277,7 +241,7 @@ const resolveChainTokenIcon = async (chainId: string, tokenAddress: string, toke
     return null;
   }
 
-  await saveFileToS3AndCache({
+  await saveFileToS3({
     Key: `token/${chainId}/${normalizedTokenAddress}`,
     Body: remote.buffer,
     ContentType: `image/${remote.format}`,
@@ -304,9 +268,9 @@ const resolveGeckoPlatformTokenIcon = async (geckoId: string, tokenList: TokenLi
 
 const resolveRawGeckoIcon = async (geckoId: string, tokenList: TokenList): Promise<Buffer | null> => {
   const rawCacheKey = `${GECKO_TOKEN_S3_PREFIX}/${geckoId}`;
-  const buffer = await getFileFromS3OrCacheBuffer(rawCacheKey);
-  if (buffer) {
-    return buffer;
+  const file = await getFileFromS3(rawCacheKey);
+  if (file) {
+    return file.Body;
   }
 
   const imgUrl = tokenList.gecko?.[geckoId];
@@ -315,7 +279,7 @@ const resolveRawGeckoIcon = async (geckoId: string, tokenList: TokenList): Promi
     return null;
   }
 
-  await saveFileToS3AndCache({
+  await saveFileToS3({
     Key: rawCacheKey,
     Body: remote.buffer,
     ContentType: `image/${remote.format}`,
@@ -572,7 +536,7 @@ export default async (req: Request, res: Response) => {
               return { status: 404, cacheControl: MAX_AGE_4_HOURS };
             }
 
-            await saveFileToS3AndCache({
+            await saveFileToS3({
               Key: `token/${chainId}/${normalizedTokenAddress}`,
               Body: remote.buffer,
               ContentType: `image/${remote.format}`,

@@ -2,5 +2,3 @@ packages: []
 allowBuilds:
   sharp: true
 minimumReleaseAge: 4320
-minimumReleaseAgeExclude:
-  - '@defillama/sdk'

@@ -2,7 +2,7 @@ import { config } from "dotenv";
 config();
 
 import Redis from "ioredis";
-import { saveFileToS3, getFileFromS3, deleteFileFromS3 } from "./s3-client";
+import { deleteFileFromS3 } from "./s3-client";
 import { withTimeout } from "./async-timeout";
 
 const REDIS_URL = process.env.REDIS_URL as string;
@@ -177,50 +177,13 @@ export const purgeCloudflareCache = async (urls: string[]) => {
   }
 };
 
-export const saveFileToS3AndCache = async (
-  payload: { Key: string; Body: Buffer; ContentType: string },
-  ttl?: string | number,
-) => {
-  try {
-    const [resS3, resRedis] = await Promise.all([saveFileToS3(payload), setCache(payload, ttl)]);
-    return resS3 && resRedis;
-  } catch (error) {
-    console.error("[error] [cache] [failed to save]", payload.Key);
-    console.error(error);
-    return false;
-  }
-};
-
 export const deleteFileFromS3AndCache = async (Key: string) => {
   try {
-    const [resS3, resRedis] = await Promise.all([deleteCache(Key), deleteFileFromS3(Key)]);
+    const [resRedis, resS3] = await Promise.all([deleteCache(Key), deleteFileFromS3(Key)]);
     return resS3 && resRedis;
   } catch (error) {
     console.error("[error] [cache] [failed to delete]", Key);
     console.error(error);
     return false;
-  }
-};
-
-export const getFileFromS3OrCacheBuffer = async (Key: string, ttl?: string | number) => {
-  try {
-    const cache = await getCache(Key);
-    const cachedBuffer = cache?.Body ?? null;
-    if (cachedBuffer !== null) {
-      return cachedBuffer;
-    }
-
-    const file = await getFileFromS3(Key);
-    if (file === null) {
-      return null;
-    }
-    const { Body, ContentType } = file;
-
-    await setCache({ Key, Body, ContentType }, ttl);
-    return Body;
-  } catch (error) {
-    console.error("[error] [cache] [failed to get S3 or redis]", Key);
-    console.error(error);
-    return null;
   }
 };

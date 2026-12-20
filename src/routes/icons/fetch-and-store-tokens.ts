@@ -1,7 +1,6 @@
 import { Request, Response } from "express";
-import { getCache, saveFileToS3AndCache } from "../../utils/cache-client";
-import { doesFileExistInS3 } from "../../utils/s3-client";
-import { TOKEN_LIST_CACHE_KEY, TokenList, compileTokenList } from "../token-list";
+import { doesFileExistInS3, saveFileToS3 } from "../../utils/s3-client";
+import { getTokenList } from "../token-list";
 import { fetchBufferWithTimeout } from "../../utils/async-timeout";
 
 const TOKEN_IMAGE_FETCH_TIMEOUT_MS = 8000;
@@ -13,14 +12,7 @@ export default async (req: Request, res: Response) => {
   }
 
   try {
-    let tokenList: TokenList;
-    const cached = await getCache(TOKEN_LIST_CACHE_KEY);
-    if (cached) {
-      const { Body } = cached;
-      tokenList = JSON.parse(Body.toString("utf-8"));
-    } else {
-      tokenList = await compileTokenList();
-    }
+    const tokenList = await getTokenList();
 
     let processed = 0;
 
@@ -46,9 +38,10 @@ export default async (req: Request, res: Response) => {
       }
     }
 
-    return "success";
+    return res.status(200).send("success");
   } catch (error: unknown) {
-    return JSON.stringify(error);
+    console.error("[error] [fetch-and-store-tokens]", error);
+    return res.status(500).send("ERROR");
   }
 };
 
@@ -61,7 +54,7 @@ const fetchAndSaveTokenImage = async (key: string, imgUrl: string) => {
   const tokenImage = await fetchBufferWithTimeout(imgUrl.replace("/thumb/", "/large/"), TOKEN_IMAGE_FETCH_TIMEOUT_MS);
 
   if (isValidImage(tokenImage)) {
-    await saveFileToS3AndCache({
+    await saveFileToS3({
       Key: key,
       Body: tokenImage.buffer,
       ContentType: tokenImage.contentType || "image/jpeg",
