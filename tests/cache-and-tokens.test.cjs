@@ -62,6 +62,11 @@ function makeMockRes() {
       this.headersSent = true;
       return this;
     },
+    json(body) {
+      this.body = body;
+      this.headersSent = true;
+      return this;
+    },
   };
 }
 
@@ -94,9 +99,8 @@ test("cache-client encodes binary with default TTL, decodes legacy JSON+base64, 
   const cacheClient = loadTs("src/utils/cache-client.ts", {
     dotenv: { config() {} },
     ioredis: MockRedis,
+    "./cache-entry": loadTs("src/utils/cache-entry.ts", {}),
     "./s3-client": {
-      saveFileToS3: async () => true,
-      getFileFromS3: async () => null,
       deleteFileFromS3: async () => true,
     },
     "./async-timeout": asyncTimeout,
@@ -170,7 +174,7 @@ test("image-resize clamps dimensions, canonicalizes cache keys, and indexes asse
       MAX_AGE_10_MINUTES: "public, max-age=600",
       MAX_AGE_4_HOURS: "public, max-age=14400",
     },
-    "./async-timeout": { fetchBufferWithTimeout: async () => null },
+    "./remote-image-fetch": { fetchBufferWithTimeout: async () => null },
   });
 
   const clamped = imageResize.extractParamsFromSearchParams(new URLSearchParams("w=99999&h=0&fit=bogus&format=jpg"));
@@ -233,6 +237,7 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
   let catalogReads = 0;
   let redisPayload = null;
   let redisShouldThrow = false;
+  let catalogShouldThrow = false;
 
   const RealDate = Date;
   class FakeDate extends RealDate {
@@ -245,8 +250,9 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
     "src/routes/token-list.ts",
     {
       "../utils/token-catalog": {
-        getCGTokenCatelog: async () => {
+        getCGTokenCatalog: async () => {
           catalogReads++;
+          if (catalogShouldThrow) throw new Error("catalog outage");
           await new Promise((resolve) => setTimeout(resolve, 15));
           return {
             schemaVersion: 2,
@@ -276,7 +282,6 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
         },
       },
       "../utils/cache-control-helper": {
-        forEveryIntervalOf: () => "public, max-age=3600",
         ttlForEveryIntervalOf: () => 3600,
       },
       "../utils/async-timeout": {
@@ -329,11 +334,134 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
   const refreshed = await tokenListMod.getTokenList();
   assert.equal(refreshed.gecko.ethereum, "https://assets.coingecko.com/eth-v2.png");
   assert.equal(catalogReads, 1);
+
+  // awaitRefresh: true waits for the shared refresh instead of returning the expired in-memory copy.
+  now += 3600 * 1000 + 120_000;
+  redisPayload = Buffer.from(
+    JSON.stringify({
+      tokens: { 1: { "0xeee": "https://assets.coingecko.com/eth-v3.png" } },
+      gecko: { ethereum: "https://assets.coingecko.com/eth-v3.png" },
+      geckoPlatforms: { ethereum: [{ chainId: 1, tokenAddress: "0xeee" }] },
+    }),
+  );
+  const awaitedFresh = await tokenListMod.getTokenList({ awaitRefresh: true });
+  assert.equal(awaitedFresh.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+
+  // Opposite edge: awaitRefresh propagates refresh failures (both Redis timeout and catalog error)
+  // while ordinary SWR callers keep serving the expired snapshot without throwing.
+  now += 3600 * 1000 + 120_000;
+  redisShouldThrow = true;
+  await assert.rejects(() => tokenListMod.getTokenList({ awaitRefresh: true }), /redis get timed out/);
+  const swrOnRedisErr = await tokenListMod.getTokenList();
+  assert.equal(swrOnRedisErr.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+
+  redisShouldThrow = false;
+  redisPayload = null;
+  catalogShouldThrow = true;
+  await assert.rejects(() => tokenListMod.getTokenList({ awaitRefresh: true }), /catalog outage/);
+  const swrOnCatalogErr = await tokenListMod.getTokenList();
+  assert.equal(swrOnCatalogErr.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+});
+
+test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures without aborting batch, and skips non-images", async () => {
+  let saveShouldSucceed = true;
+  let fetchMode = "ok";
+  const getTokenListCalls = [];
+  const realRemoteImageFetch = loadTs("src/utils/remote-image-fetch.ts", {
+    dns: require("dns"),
+    https: require("https"),
+    net: require("net"),
+  });
+  const handler = loadTs(
+    "src/routes/icons/fetch-and-store-tokens.ts",
+    {
+      "../../utils/admin-auth": loadTs("src/utils/admin-auth.ts", { crypto: require("crypto") }, { process: { env: { ADMIN_AUTH: "secret" } } }),
+      "../../utils/s3-client": {
+        doesFileExistInS3: async () => false,
+        saveFileToS3: async () => saveShouldSucceed,
+      },
+      "../token-list": {
+        getTokenList: async (opts) => {
+          getTokenListCalls.push(opts);
+          return {
+            tokens: {
+              1: {
+                "0xabc": "https://assets.coingecko.com/coins/images/1/thumb/a.png",
+                "0xext": "https://example.com/other.png",
+                "0xspoof": "https://assets.coingecko.com.evil.com/coins/images/9/thumb/z.png",
+              },
+            },
+            gecko: {
+              coinA: "https://assets.coingecko.com/coins/images/2/thumb/b.png",
+              coinB: "https://assets.coingecko.com/coins/images/3/thumb/c.png",
+            },
+          };
+        },
+      },
+      "../../utils/remote-image-fetch": {
+        parsePublicHttpsUrl: realRemoteImageFetch.parsePublicHttpsUrl,
+        fetchBufferWithTimeout: async (url) => {
+          if (fetchMode === "mixed") {
+            if (url.includes("/1/")) throw new Error("network timeout");
+            if (url.includes("/2/")) {
+              return { buffer: Buffer.alloc(0), contentType: "text/plain", responseUrl: url, ok: false, status: 429 };
+            }
+            if (url.includes("/3/")) {
+              return { buffer: Buffer.from("img"), contentType: "image/png", responseUrl: url, ok: true, status: 200 };
+            }
+          }
+          if (fetchMode === "non-image") {
+            return { buffer: Buffer.from("<html/>"), contentType: "text/html", responseUrl: url, ok: true, status: 200 };
+          }
+          return {
+            buffer: Buffer.from("img"),
+            contentType: "image/png",
+            responseUrl: url,
+            ok: true,
+            status: 200,
+          };
+        },
+      },
+    },
+    { process: { env: { ADMIN_AUTH: "secret" } } },
+  ).default;
+
+  const authReq = { headers: { authorization: "Llama secret" } };
+
+  // Success path: non-CoinGecko and spoofed-prefix URLs are skipped, 3 CoinGecko images saved, requests awaitRefresh: true.
+  const okRes = makeMockRes();
+  await handler(authReq, okRes);
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual({ ...okRes.body }, { processed: 5, saved: 3, failed: 0 });
+  assert.equal(getTokenListCalls[0].awaitRefresh, true);
+
+  // S3 write failures return 500 with failure count.
+  saveShouldSucceed = false;
+  const s3FailRes = makeMockRes();
+  await handler(authReq, s3FailRes);
+  assert.equal(s3FailRes.statusCode, 500);
+  assert.deepEqual({ ...s3FailRes.body }, { processed: 5, saved: 0, failed: 3 });
+
+  // Network exception + HTTP 429 count as individual failures and batch continues to save coinB.
+  saveShouldSucceed = true;
+  fetchMode = "mixed";
+  const mixedRes = makeMockRes();
+  await handler(authReq, mixedRes);
+  assert.equal(mixedRes.statusCode, 500);
+  assert.deepEqual({ ...mixedRes.body }, { processed: 5, saved: 1, failed: 2 });
+
+  // Opposite edge: 200 non-image content types remain skipped (200 with 0 failures).
+  fetchMode = "non-image";
+  const nonImageRes = makeMockRes();
+  await handler(authReq, nonImageRes);
+  assert.equal(nonImageRes.statusCode, 200);
+  assert.deepEqual({ ...nonImageRes.body }, { processed: 5, saved: 0, failed: 0 });
 });
 
 test("gecko and chain token routes hit Redis cache, honor platform/local tags, and coalesce misses", async () => {
   const redisStore = new Map();
   let s3Reads = 0;
+  let s3Writes = [];
   let resizeBufferCalls = 0;
   let resizeImageCalls = 0;
   let remoteFetches = 0;
@@ -363,6 +491,7 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
     "../../utils/image-resize": {
       extractParams: () => ({ width: 48, height: 48, fit: "contain", format: "webp" }),
       getCacheKey: (req) => req.originalUrl.replace(/^\//, ""),
+      isSafePathSegment: (v) => v.length > 0 && v !== "." && v !== ".." && !/[\\/\0]/.test(v),
       findAssetPath: (id, root) =>
         hasLocalGeckoFile && root === "assets/tokens/gecko" && id === "my-coin" ? "assets/tokens/gecko/my-coin.png" : null,
       getImage: async (id, root) => ({ kind: "local", id, root }),
@@ -386,12 +515,17 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
         redisStore.set(payload.Key, payload);
         return true;
       },
-      getFileFromS3OrCacheBuffer: async (key) => {
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async (key) => {
         s3Reads++;
-        if (key === "token/1/0xabc") return Buffer.from("raw-platform-s3");
+        if (key === "token/1/0xabc") return { Body: Buffer.from("raw-platform-s3"), ContentType: "image/png" };
         return null;
       },
-      saveFileToS3AndCache: async () => true,
+      saveFileToS3: async (payload) => {
+        s3Writes.push(payload.Key);
+        return true;
+      },
     },
     "../../utils/cache-control-helper": {
       MAX_AGE_1_YEAR: "public, max-age=31536000",
@@ -449,6 +583,8 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
   );
   assert.equal(remoteFetches, 1);
   assert.equal(resizeBufferCalls, 2);
+  assert.deepEqual(s3Writes, ["token/gecko/gecko-only"]);
+  assert.equal(redisStore.has("token/gecko/gecko-only"), false, "raw HD token image must not be stored in Redis");
   for (const res of concurrentResponses) {
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.toString(), "resized:remote:https://example.com/gecko-only.png");
@@ -486,6 +622,7 @@ test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platf
     "../../utils/image-resize": {
       extractParams: () => ({ width: 48, height: 48, fit: "contain", format: "webp" }),
       getCacheKey: (req) => req.originalUrl.replace(/^\//, ""),
+      isSafePathSegment: (v) => v.length > 0 && v !== "." && v !== ".." && !/[\\/\0]/.test(v),
       findAssetPath: () => null,
       getImage: async () => null,
       fetchRemoteImageBuffer: async (url) => {
@@ -507,8 +644,10 @@ test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platf
         redisStore.set(payload.Key, payload);
         return true;
       },
-      getFileFromS3OrCacheBuffer: async () => null,
-      saveFileToS3AndCache: async () => true,
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async () => null,
+      saveFileToS3: async () => true,
     },
     "../../utils/cache-control-helper": {
       MAX_AGE_1_YEAR: "public, max-age=31536000",
@@ -613,7 +752,7 @@ test("trusted local protocol assets over 25M pixels resize cleanly while oversiz
       MAX_AGE_10_MINUTES: "public, max-age=600",
       MAX_AGE_4_HOURS: "public, max-age=14400",
     },
-    "./async-timeout": { fetchBufferWithTimeout: async () => null },
+    "./remote-image-fetch": { fetchBufferWithTimeout: async () => null },
   });
 
   // Existing >25M-pixel repo icons must still load and resize cleanly.
@@ -633,68 +772,485 @@ test("trusted local protocol assets over 25M pixels resize cleanly while oversiz
   assert.equal(await imageResize.isImage(oversizedBuf), false);
 });
 
-test("fetchBufferWithTimeout enforces maxBytes for both content-length and streamed bodies", async () => {
-  let mockResponse;
-  const asyncTimeout = loadTs("src/utils/async-timeout.ts", {}, { fetch: async () => mockResponse });
+test("fetchBufferWithTimeout enforces maxBytes, bounded sockets, immediate error/redirect teardown, DNS public IPs, and redirect validation", async () => {
+  const { EventEmitter } = require("events");
+  const net = require("net");
+  let dnsResults = new Map([
+    ["example.com", [{ address: "93.184.216.34", family: 4 }]],
+    ["fdusd.org", [{ address: "104.21.10.20", family: 4 }]],
+    ["fc.example.com", [{ address: "2606:4700::6815:a14", family: 6 }]],
+    ["rebind.example.com", [{ address: "169.254.169.254", family: 4 }]],
+    ["ula6.example.com", [{ address: "fd12:3456::1", family: 6 }]],
+  ]);
+  const requestedUrls = [];
+  const createdAgents = [];
+  const requestAgents = [];
+  let mockHandler;
 
-  // Oversized via Content-Length header.
-  let cancelled = false;
-  mockResponse = {
-    ok: true,
-    status: 200,
-    url: "https://example.com/huge.png",
-    headers: new Headers({ "content-type": "image/png", "content-length": "2048" }),
-    body: {
-      cancel: async () => {
-        cancelled = true;
+  const mockHttps = {
+    Agent: class MockAgent {
+      constructor(opts) {
+        this.options = opts;
+        createdAgents.push(this);
+      }
+    },
+    request(url, options, cb) {
+      requestAgents.push(options.agent);
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      req.end = () => {
+        const hostname = url.hostname.replace(/^\[|\]$/g, "");
+        options.lookup(hostname, { all: true }, (lookupErr) => {
+          if (lookupErr) {
+            req.emit("error", lookupErr);
+            return;
+          }
+          requestedUrls.push(url.toString());
+          const spec = mockHandler(url.toString());
+          spec.req = req;
+          const res = new EventEmitter();
+          res.statusCode = spec.status ?? 200;
+          res.headers = spec.headers ?? {};
+          res.resume = () => {
+            spec.resumed = true;
+          };
+          res.destroy = () => {
+            spec.destroyed = true;
+          };
+          cb(res);
+          if (spec.chunks) {
+            queueMicrotask(() => {
+              for (const chunk of spec.chunks) {
+                if (req.destroyed || spec.destroyed) return;
+                res.emit("data", chunk);
+              }
+              if (!req.destroyed && !spec.destroyed) res.emit("end");
+            });
+          }
+        });
+      };
+      return req;
+    },
+  };
+
+  const remoteImageFetch = loadTs("src/utils/remote-image-fetch.ts", {
+    dns: {
+      lookup(hostname, _opts, cb) {
+        const addrs = dnsResults.get(hostname);
+        if (!addrs) return cb(new Error(`NXDOMAIN ${hostname}`));
+        cb(null, addrs);
       },
     },
+    https: mockHttps,
+    net,
+  });
+
+  // Agent bounds per-host, global total, and idle sockets explicitly.
+  assert.equal(createdAgents.length, 1);
+  const agentOpts = createdAgents[0].options;
+  assert.equal(agentOpts.keepAlive, true);
+  assert.ok(Number.isFinite(agentOpts.maxSockets) && agentOpts.maxSockets > 0);
+  assert.ok(Number.isFinite(agentOpts.maxTotalSockets) && agentOpts.maxTotalSockets >= agentOpts.maxSockets);
+  assert.ok(Number.isFinite(agentOpts.maxFreeSockets) && agentOpts.maxFreeSockets > 0);
+  assert.ok(Number.isFinite(agentOpts.timeout) && agentOpts.timeout > 0);
+
+  // Valid public domains starting with fc / fd are NOT falsely rejected by IPv6 rules.
+  let okSpec;
+  mockHandler = () => {
+    okSpec = { status: 200, headers: { "content-type": "image/png" }, chunks: [Buffer.from([1, 2, 3])], destroyed: false };
+    return okSpec;
   };
-  const headerReject = await asyncTimeout.fetchBufferWithTimeout("https://example.com/huge.png", 1000, 1024);
+  const fdRes = await remoteImageFetch.fetchBufferWithTimeout("https://fdusd.org/logo.png", 1000, 1024);
+  assert.equal(fdRes.ok, true);
+  assert.equal(okSpec.destroyed, false);
+  assert.equal(okSpec.req.destroyed, false);
+  const fcRes = await remoteImageFetch.fetchBufferWithTimeout("https://fc.example.com/logo.png", 1000, 1024);
+  assert.equal(fcRes.ok, true);
+
+  // Non-2xx responses immediately destroy res and req instead of draining via res.resume().
+  let errSpec;
+  mockHandler = () => {
+    errSpec = { status: 500, headers: { "content-type": "text/plain" }, destroyed: false, resumed: false };
+    return errSpec;
+  };
+  const errRes = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/error", 1000, 1024);
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.status, 500);
+  assert.equal(errSpec.destroyed, true);
+  assert.equal(errSpec.req.destroyed, true);
+  assert.equal(errSpec.resumed, false);
+
+  // Oversized via Content-Length header.
+  let clSpec;
+  mockHandler = () => {
+    clSpec = { status: 200, headers: { "content-type": "image/png", "content-length": "2048" }, destroyed: false };
+    return clSpec;
+  };
+  const headerReject = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/huge.png", 1000, 1024);
   assert.equal(headerReject.ok, false);
   assert.equal(headerReject.status, 413);
-  assert.equal(cancelled, true);
+  assert.equal(clSpec.destroyed, true);
+  assert.equal(clSpec.req.destroyed, true);
 
   // Oversized via streamed chunks without Content-Length.
-  const chunks = [new Uint8Array(600), new Uint8Array(600)];
-  let i = 0;
-  let readerCancelled = false;
-  mockResponse = {
-    ok: true,
+  mockHandler = () => ({
     status: 200,
-    url: "https://example.com/stream.png",
-    headers: new Headers({ "content-type": "image/png" }),
-    body: {
-      getReader: () => ({
-        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
-        cancel: async () => {
-          readerCancelled = true;
-        },
-      }),
-    },
-  };
-  const streamReject = await asyncTimeout.fetchBufferWithTimeout("https://example.com/stream.png", 1000, 1024);
+    headers: { "content-type": "image/png" },
+    chunks: [Buffer.alloc(600), Buffer.alloc(600)],
+  });
+  const streamReject = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/stream.png", 1000, 1024);
   assert.equal(streamReject.ok, false);
   assert.equal(streamReject.status, 413);
-  assert.equal(readerCancelled, true);
 
-  // Opposite edge: response within limit succeeds with concatenated bytes.
-  const okChunks = [Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5])];
-  let j = 0;
-  mockResponse = {
-    ok: true,
-    status: 200,
-    url: "https://example.com/ok.png",
-    headers: new Headers({ "content-type": "image/png" }),
-    body: {
-      getReader: () => ({
-        read: async () => (j < okChunks.length ? { done: false, value: okChunks[j++] } : { done: true }),
-        cancel: async () => {},
-      }),
+  // Domain whose DNS resolves to cloud metadata or IPv6 ULA is rejected at connection time.
+  await assert.rejects(() => remoteImageFetch.fetchBufferWithTimeout("https://rebind.example.com/a.png", 1000, 1024), /Blocked non-public address/);
+  await assert.rejects(() => remoteImageFetch.fetchBufferWithTimeout("https://ula6.example.com/a.png", 1000, 1024), /Blocked non-public address/);
+
+  // Redirect responses are destroyed immediately; redirects to private/plaintext/malformed targets are blocked; public HTTPS succeeds.
+  const redirSpecs = [];
+  mockHandler = (url) => {
+    const record = (spec) => {
+      redirSpecs.push({ url, spec });
+      return spec;
+    };
+    if (url.includes("/to-private")) return record({ status: 302, headers: { location: "http://169.254.169.254/latest" }, destroyed: false, resumed: false });
+    if (url.includes("/to-ipv4-mapped")) return record({ status: 302, headers: { location: "https://[::ffff:127.0.0.1]/secret" }, destroyed: false, resumed: false });
+    if (url.includes("/to-nat64")) return record({ status: 302, headers: { location: "https://[64:ff9b::169.254.169.254]/latest" }, destroyed: false, resumed: false });
+    if (url.includes("/to-malformed")) return record({ status: 302, headers: { location: "http://[" }, destroyed: false, resumed: false });
+    if (url.includes("/to-public")) return record({ status: 302, headers: { location: "https://fdusd.org/final.png" }, destroyed: false, resumed: false });
+    return { status: 200, headers: { "content-type": "image/png" }, chunks: [Buffer.from([4, 5])] };
+  };
+  const redirPrivate = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/to-private", 1000, 1024);
+  assert.equal(redirPrivate.ok, false);
+  assert.equal(redirPrivate.status, 400);
+  const redirMapped = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/to-ipv4-mapped", 1000, 1024);
+  assert.equal(redirMapped.ok, false);
+  assert.equal(redirMapped.status, 400);
+  const redirNat64 = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/to-nat64", 1000, 1024);
+  assert.equal(redirNat64.ok, false);
+  assert.equal(redirNat64.status, 400);
+  const redirMalformed = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/to-malformed", 1000, 1024);
+  assert.equal(redirMalformed.ok, false);
+  assert.equal(redirMalformed.status, 400);
+  const redirOk = await remoteImageFetch.fetchBufferWithTimeout("https://example.com/to-public", 1000, 1024);
+  assert.equal(redirOk.ok, true);
+  assert.equal(redirOk.responseUrl, "https://fdusd.org/final.png");
+  assert.deepEqual(redirOk.buffer, Buffer.from([4, 5]));
+  assert.equal(redirSpecs.length, 5);
+  for (const { url, spec } of redirSpecs) {
+    assert.equal(spec.destroyed, true, `expected redirect response destroyed for ${url}`);
+    assert.equal(spec.req.destroyed, true, `expected redirect request destroyed for ${url}`);
+    assert.equal(spec.resumed, false, `expected redirect response not resumed for ${url}`);
+  }
+  assert.ok(requestAgents.length > 0);
+  assert.ok(requestAgents.every((agent) => agent === createdAgents[0]), "expected every https.request call to use the configured agent");
+});
+
+test("original cleanup verifies formats, bounds S3 concurrency, handles disappeared keys, and drains workers on Redis failure", async () => {
+  const crypto = require("crypto");
+  const codec = loadTs("src/utils/cache-entry.ts", {});
+  const body = Buffer.from([0xff, 0, 0x80, 0x33]);
+  const binary = codec.encodeCacheEntry(body, "image/png");
+  const legacy = Buffer.from(JSON.stringify({ ContentType: "image/png", Body: body.toString("base64") }));
+  const store = new Map([
+    ["token/1/0xabc", binary],
+    ["token/gecko/bitcoin", legacy],
+    ["token/0/usd coin", binary],
+    ["token/1/has space", binary],
+    ["token/10/missing", binary],
+    ["token/10/different", binary],
+    ["token/10/corrupt", Buffer.from("bad")],
+    ["token/10/invalid-type", Buffer.from(JSON.stringify({ Body: body.toString("base64"), ContentType: 42 }))],
+    ["token/10/tagged", codec.encodeCacheEntry(body, "image/png", "P")],
+    ["token/10/changed", binary],
+    ["token/10/vanished", binary],
+    ["icons/tokens/1/0xabc-w-32", binary],
+    ["token/1/extra/path", binary],
+    ["token/list/metadata", binary],
+  ]);
+  const reads = [];
+  let activeS3 = 0;
+  let maxActiveS3 = 0;
+  const { cleanupOriginals } = loadTs("src/scripts/cleanup-originals.ts", {
+    "dotenv/config": {},
+    crypto,
+    ioredis: class {},
+    "../utils/cache-entry": codec,
+    "../utils/s3-client": {
+      async getFileFromS3(key) {
+        activeS3++;
+        maxActiveS3 = Math.max(maxActiveS3, activeS3);
+        reads.push(key);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          if (key === "token/10/missing") return null;
+          if (key === "token/10/different") return { Body: Buffer.from([1, 2, 3, 4]) };
+          if (key === "token/10/changed") store.set(key, legacy);
+          if (key === "token/10/vanished") store.delete(key);
+          return { Body: body };
+        } finally {
+          activeS3--;
+        }
+      },
+    },
+  });
+  const redis = {
+    async scan(cursor, match, pattern) {
+      assert.equal(match, "MATCH");
+      assert.equal(pattern, "token/*");
+      const keys = [...store.keys()];
+      // Duplicate a key within the same SCAN page to verify per-page dedupe without unbounded state.
+      return cursor === "0" ? ["42", [...keys.slice(2), "token/10/missing"]] : ["0", [...keys.slice(0, 2), "token/1/0xabc"]];
+    },
+    async getBuffer(key) {
+      return store.get(key);
+    },
+    async eval(script, numKeys, key, expectedSha1) {
+      assert.equal(numKeys, 1);
+      assert.match(script, /redis\.sha1hex\(current\) == ARGV\[1\]/);
+      assert.match(script, /redis\.call\("UNLINK", KEYS\[1\]\)/);
+      assert.match(expectedSha1, /^[0-9a-f]{40}$/);
+      const current = store.get(key);
+      if (!current) return 0;
+      const currentSha1 = crypto.createHash("sha1").update(current).digest("hex");
+      if (currentSha1 !== expectedSha1) return 0;
+      return Number(store.delete(key));
     },
   };
-  const okResult = await asyncTimeout.fetchBufferWithTimeout("https://example.com/ok.png", 1000, 1024);
-  assert.equal(okResult.ok, true);
-  assert.equal(okResult.status, 200);
-  assert.deepEqual(okResult.buffer, Buffer.from([1, 2, 3, 4, 5]));
+
+  const dry = await cleanupOriginals(redis, false, 2);
+  assert.equal(dry.verified, 5);
+  assert.equal(dry.removed, 0);
+  assert.equal(maxActiveS3, 2);
+  assert.deepEqual([...reads].sort(), [
+    "token/0/usd coin",
+    "token/1/0xabc",
+    "token/10/changed",
+    "token/10/different",
+    "token/10/missing",
+    "token/10/vanished",
+    "token/gecko/bitcoin",
+  ]);
+
+  store.set("token/10/changed", binary);
+  store.set("token/10/vanished", binary);
+  maxActiveS3 = 0;
+  const applied = await cleanupOriginals(redis, true, 2);
+  assert.equal(maxActiveS3, 2);
+  assert.deepEqual({ ...applied }, {
+    checked: 10,
+    verified: 5,
+    removed: 3,
+    unavailable: 1,
+    mismatch: 1,
+    invalid: 3,
+    changed: 2,
+  });
+  assert.equal(store.has("token/1/0xabc"), false);
+  assert.equal(store.has("token/gecko/bitcoin"), false);
+  assert.equal(store.has("token/0/usd coin"), false);
+  assert.equal(store.has("token/1/has space"), true);
+  assert.equal(store.has("token/10/vanished"), false);
+  assert.equal(store.get("token/10/changed"), legacy);
+
+  // Mid-batch Redis error stops dispatching new keys and waits for in-flight workers to settle before rejecting.
+  let inFlightWorkers = 0;
+  let activeWhenRejected = -1;
+  const startedKeys = [];
+  const { cleanupOriginals: cleanupWithErr } = loadTs("src/scripts/cleanup-originals.ts", {
+    "dotenv/config": {},
+    crypto,
+    ioredis: class {},
+    "../utils/cache-entry": codec,
+    "../utils/s3-client": {
+      async getFileFromS3(key) {
+        inFlightWorkers++;
+        startedKeys.push(key);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, key.endsWith("slow") ? 30 : 5));
+          return { Body: body };
+        } finally {
+          inFlightWorkers--;
+        }
+      },
+    },
+  });
+  const failingRedis = {
+    async scan() {
+      return ["0", ["token/1/slow", "token/1/fail", "token/1/never1", "token/1/never2"]];
+    },
+    async getBuffer() {
+      return binary;
+    },
+    async eval(_s, _n, key) {
+      if (key === "token/1/fail") throw new Error("redis write failed");
+      return 1;
+    },
+  };
+  await assert.rejects(
+    async () => {
+      try {
+        await cleanupWithErr(failingRedis, true, 2);
+      } catch (err) {
+        activeWhenRejected = inFlightWorkers;
+        throw err;
+      }
+    },
+    /redis write failed/,
+  );
+  assert.equal(activeWhenRejected, 0, "in-flight workers must settle before rejecting");
+  assert.deepEqual(startedKeys.sort(), ["token/1/fail", "token/1/slow"]);
+});
+
+test("security hardening blocks Host header key hijack, missing ADMIN_AUTH bypass, traversal params, and non-HTTPS/private fetches", async () => {
+  const crypto = require("crypto");
+
+  // 1. Fail-closed admin auth when ADMIN_AUTH is missing, empty, or mismatched.
+  for (const env of [{}, { ADMIN_AUTH: "" }, { ADMIN_AUTH: "   " }]) {
+    const { isAuthorizedAdmin } = loadTs("src/utils/admin-auth.ts", { crypto }, { process: { env } });
+    assert.equal(isAuthorizedAdmin("Llama undefined"), false);
+    assert.equal(isAuthorizedAdmin("Llama "), false);
+    assert.equal(isAuthorizedAdmin(undefined), false);
+  }
+  {
+    const { isAuthorizedAdmin } = loadTs("src/utils/admin-auth.ts", { crypto }, { process: { env: { ADMIN_AUTH: "top-secret" } } });
+    assert.equal(isAuthorizedAdmin("Llama wrong"), false);
+    assert.equal(isAuthorizedAdmin("Llama top-secre"), false);
+    assert.equal(isAuthorizedAdmin("Llama top-secret"), true);
+  }
+
+  // 2. Host header injection and protocol-relative URLs cannot hijack cache keys; remote fetch blocks http:// and private IPs.
+  const fetchedUrls = [];
+  const remoteImageFetchForResize = loadTs("src/utils/remote-image-fetch.ts", {
+    dns: require("dns"),
+    https: require("https"),
+    net: require("net"),
+  });
+  const imageResize = loadTs("src/utils/image-resize.ts", {
+    dotenv: { config() {} },
+    fs: { existsSync: () => false, readdirSync: () => [], readFileSync: () => "{}" },
+    path,
+    sharp: Object.assign(
+      () => ({ metadata: async () => ({ format: "png" }) }),
+      {
+        cache() {},
+        concurrency() {},
+        fit: { contain: "contain", cover: "cover", fill: "fill", inside: "inside", outside: "outside" },
+      },
+    ),
+    "./cache-client": {
+      getCache: async () => null,
+      setCache: async () => true,
+      sluggify: (s) =>
+        decodeURIComponent(s)
+          .toLowerCase()
+          .replace(/[^\w/]+/g, "-")
+          .replace(/^-+/, "")
+          .replace(/-+$/, ""),
+    },
+    "./cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "./remote-image-fetch": {
+      parsePublicHttpsUrl: remoteImageFetchForResize.parsePublicHttpsUrl,
+      fetchBufferWithTimeout: async (url) => {
+        fetchedUrls.push(url);
+        return { buffer: Buffer.from("png"), contentType: "image/png", responseUrl: url, ok: true, status: 200 };
+      },
+    },
+  });
+
+  const spoofedHostReq = {
+    protocol: "https",
+    originalUrl: "/icons/protocols/aave?w=48&h=48",
+    url: "/icons/protocols/aave?w=48&h=48",
+    params: { category: "protocols", name: "aave" },
+    get: (h) => (h.toLowerCase() === "host" ? "evil.com/token-list-v7#" : undefined),
+  };
+  assert.equal(imageResize.getCacheKey(spoofedHostReq), "icons/protocols/aave-w-48-h-48");
+  assert.equal(imageResize.getCacheKey(makeMockReq("//evil.com/token-list-v7")), null);
+  assert.equal(imageResize.getCacheKey(makeMockReq("/\\evil.com/token-list-v7")), null);
+
+  // Traversal :name on /icons/:category/:name returns 400.
+  const dotDotRes = makeMockRes();
+  await imageResize.handleImageResize(makeMockReq("/icons/protocols/..", { category: "protocols", name: ".." }), dotDotRes);
+  assert.equal(dotDotRes.statusCode, 400);
+
+  // Remote image fetches reject plaintext http:// and private/loopback/metadata/CGNAT/IPv4-mapped hosts,
+  // but allow valid public https:// domains including fc*/fd* names.
+  for (const blocked of [
+    "http://assets.coingecko.com/logo.png",
+    "https://127.0.0.1/logo.png",
+    "https://100.64.0.1/cgnat.png",
+    "https://localhost/logo.png",
+    "https://localhost./logo.png",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/internal.png",
+    "https://192.168.1.1/logo.png",
+    "https://[::1]/logo.png",
+    "https://[::ffff:127.0.0.1]/logo.png",
+    "https://[fc00::1]/logo.png",
+  ]) {
+    assert.equal(await imageResize.fetchRemoteImageBuffer(blocked), null, `expected ${blocked} to be rejected`);
+  }
+  assert.equal(fetchedUrls.length, 0);
+  const okRemote = await imageResize.fetchRemoteImageBuffer("https://assets.coingecko.com/coins/1/thumb/a.png");
+  assert.ok(okRemote);
+  const okFdDomain = await imageResize.fetchRemoteImageBuffer("https://fdusd.org/logo.png");
+  assert.ok(okFdDomain);
+  assert.deepEqual(fetchedUrls, ["https://assets.coingecko.com/coins/1/large/a.png", "https://fdusd.org/logo.png"]);
+
+  // 3. Token routes reject non-numeric chainId, traversal tokenAddress, and . / .. geckoIds before touching S3 or Redis.
+  let s3Touched = 0;
+  let redisTouched = 0;
+  const tokensMod = loadTs("src/routes/icons/tokens.ts", {
+    crypto,
+    fs: { existsSync: () => false, readdirSync: () => [], readFileSync: () => Buffer.alloc(0) },
+    "../../utils/image-resize": imageResize,
+    "../../utils/cache-client": {
+      getCache: async () => {
+        redisTouched++;
+        return null;
+      },
+      setCache: async () => true,
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async () => {
+        s3Touched++;
+        return null;
+      },
+      saveFileToS3: async () => true,
+    },
+    "../../utils/cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "../token-list": { getTokenList: async () => ({ tokens: {}, gecko: {}, geckoPlatforms: {} }) },
+  });
+
+  for (const params of [
+    { chainId: "../secret", tokenAddress: "0xabc" },
+    { chainId: "eth", tokenAddress: "0xabc" },
+    { chainId: "1", tokenAddress: ".." },
+    { chainId: "1", tokenAddress: "." },
+    { chainId: "1", tokenAddress: "../other" },
+    { chainId: "1", tokenAddress: "a\\b" },
+  ]) {
+    const res = makeMockRes();
+    await tokensMod.default(makeMockReq(`/icons/tokens/${encodeURIComponent(params.chainId)}/${encodeURIComponent(params.tokenAddress)}`, params), res);
+    assert.equal(res.statusCode, 400);
+  }
+  for (const badGecko of [".", "..", "../etc"]) {
+    const res = makeMockRes();
+    await tokensMod.geckoTokensHandler(makeMockReq(`/icons/tokens/gecko/${encodeURIComponent(badGecko)}`, { geckoId: badGecko }), res);
+    assert.equal(res.statusCode, 400);
+  }
+  assert.equal(s3Touched, 0);
+  assert.equal(redisTouched, 0);
 });

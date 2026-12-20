@@ -3,12 +3,12 @@ config();
 
 import { existsSync, readdirSync, readFileSync } from "fs";
 import path from "path";
-import type { FitEnum } from "sharp";
+import type { FitEnum, Sharp } from "sharp";
 import sharp from "sharp";
 import { getCache, setCache, sluggify } from "./cache-client";
 import { MAX_AGE_1_YEAR, MAX_AGE_10_MINUTES, MAX_AGE_4_HOURS } from "./cache-control-helper";
 import type { Request, Response } from "express";
-import { fetchBufferWithTimeout } from "./async-timeout";
+import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "./remote-image-fetch";
 
 // Resize outputs are cached in Redis and Cloudflare CDN; disabling libvips's internal cache
 // and capping concurrency prevents glibc malloc arena retention under concurrent traffic.
@@ -63,7 +63,14 @@ export function formatCanonicalQuery(searchParams: URLSearchParams): string {
   return parts.length > 0 ? `?${parts.join("&")}` : "";
 }
 
-const parseRequestUrl = (req: Request) => new URL(`${req.protocol}://${req.get("host") || "localhost"}${req.originalUrl}`);
+// Never interpolate req.get("host") so a crafted Host header cannot hijack url.pathname / Redis cache keys.
+const parseRequestUrl = (req: Request) => {
+  const raw = req.originalUrl;
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+    throw new Error(`Invalid request URL: ${raw}`);
+  }
+  return new URL(raw, "http://localhost");
+};
 
 export function extractParams(req: Request): ResizeParams {
   return extractParamsFromSearchParams(parseRequestUrl(req).searchParams);
@@ -104,7 +111,7 @@ export const resizeImageBuffer = async (params: ResizeParams, buffer: Buffer) =>
   };
 };
 
-export const resizeImage = async (params: ResizeParams, image: sharp.Sharp) => {
+export const resizeImage = async (params: ResizeParams, image: Sharp) => {
   const { width, height, fit, format } = params;
   // determine if the image is a gif
   const isGIF = (await image.metadata()).format === "gif";
@@ -186,7 +193,8 @@ export const ASSETS_ROOT_MAP: { [key: string]: `assets/${string}` | undefined } 
   "stocks": "assets/stocks",
 };
 
-const isSafePathSegment = (value: string) => value.length > 0 && value !== "." && value !== ".." && !/[\\/]/.test(value);
+export const isSafePathSegment = (value: string) =>
+  value.length > 0 && value !== "." && value !== ".." && !/[\\/\0]/.test(value);
 const EQUITY_ASSETS_ROOT = path.join("assets/equities", "US");
 const EQUITY_FLAGS_ROOT = path.join("assets/equities", "flags");
 const EQUITY_LOGO_ALIASES: Record<string, string> = {
@@ -396,6 +404,15 @@ export const handleRwaAssetImageResize = async (req: Request, res: Response) => 
 export const handleImageResize = async (req: Request, res: Response) => {
   try {
     const { category, name } = req.params;
+    if (!isSafePathSegment(name)) {
+      return res
+        .status(400)
+        .set({
+          "Cache-Control": MAX_AGE_1_YEAR,
+          "CDN-Cache-Control": MAX_AGE_1_YEAR,
+        })
+        .send("BAD REQUEST");
+    }
     const Key = getCacheKey(req);
 
     if (!Object.hasOwn(ASSETS_ROOT_MAP, category)) {
@@ -429,44 +446,6 @@ export const handleImageResize = async (req: Request, res: Response) => {
       .status(500)
       .set({ "Cache-Control": MAX_AGE_10_MINUTES, "CDN-Cache-Control": MAX_AGE_10_MINUTES })
       .send("ERROR");
-  }
-};
-
-// cacheKey includes both the path and query params
-export const getResizeImageResponse = async (cacheKey: string, params: ResizeParams, buffer: Buffer) => {
-  try {
-    const cacheObject = await getCache(cacheKey);
-    if (cacheObject) {
-      return new Response(cacheObject.Body, {
-        headers: {
-          "Content-Type": cacheObject.ContentType,
-          "Cache-Control": MAX_AGE_1_YEAR,
-          "CDN-Cache-Control": MAX_AGE_1_YEAR,
-        },
-        status: 200,
-      });
-    }
-
-    const { payload, contentType } = await resizeImageBuffer(params, buffer);
-    await setCache({ Key: cacheKey, Body: payload, ContentType: contentType });
-    return new Response(payload, {
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": MAX_AGE_1_YEAR,
-        "CDN-Cache-Control": MAX_AGE_1_YEAR,
-      },
-      status: 200,
-    });
-  } catch (error) {
-    console.error(`[error] [getResizeImageResponse] ${cacheKey} ${JSON.stringify(params)}`);
-    console.error(error);
-    return new Response(`ERROR`, {
-      headers: {
-        "Cache-Control": MAX_AGE_10_MINUTES,
-        "CDN-Cache-Control": MAX_AGE_10_MINUTES,
-      },
-      status: 500,
-    });
   }
 };
 
@@ -505,13 +484,14 @@ export function findAssetPath(src: string, assetsRoot: string): string | null {
 
 export const fetchRemoteImageBuffer = async (src: string): Promise<{ buffer: Buffer; format: string } | null> => {
   try {
-    if (!src.startsWith("http")) {
+    const parsedUrl = parsePublicHttpsUrl(src);
+    if (!parsedUrl) {
       return null;
     }
-    if (blacklistedDomains.some((domain) => src.toLowerCase().includes(domain.toLowerCase()))) {
+    if (blacklistedDomains.some((domain) => parsedUrl.hostname.toLowerCase().includes(domain.toLowerCase()))) {
       return null;
     }
-    const url = src.replace("/thumb/", "/large/");
+    const url = parsedUrl.toString().replace("/thumb/", "/large/");
     const { buffer, contentType, ok, status, responseUrl } = await fetchBufferWithTimeout(url, IMAGE_FETCH_TIMEOUT_MS);
     if (!ok || !contentType?.startsWith("image")) {
       console.error(`[error] [getImage] invalid response ${status} ${contentType ?? "unknown"} ${responseUrl}`);
@@ -538,7 +518,7 @@ export const getImage = async (src: string, assetsRoot?: string) => {
       const image = sharp(srcPath);
       await image.metadata();
       return image;
-    } else if (src.startsWith("http")) {
+    } else if (src.startsWith("https://")) {
       const remote = await fetchRemoteImageBuffer(src);
       return remote ? sharp(remote.buffer, SHARP_REMOTE_INPUT_OPTIONS) : null;
     } else {

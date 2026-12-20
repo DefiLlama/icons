@@ -1,7 +1,6 @@
-import { getCGTokenCatelog, CoinGeckoCatalog } from "../utils/token-catalog";
-import { Response } from "express";
-import { setCache, getCache, getCacheStrict } from "../utils/cache-client";
-import { forEveryIntervalOf, ttlForEveryIntervalOf } from "../utils/cache-control-helper";
+import { getCGTokenCatalog, CoinGeckoCatalog } from "../utils/token-catalog";
+import { setCache, getCacheStrict } from "../utils/cache-client";
+import { ttlForEveryIntervalOf } from "../utils/cache-control-helper";
 import { fetchJsonWithTimeout } from "../utils/async-timeout";
 
 export type TokenList = {
@@ -108,12 +107,8 @@ const getCatalogLogos = (catalog: CoinGeckoCatalog) => {
   return logos;
 };
 
-export const compileGeckoLogoList = async (): Promise<Record<string, string>> => {
-  return getCatalogLogos(await getCGTokenCatelog());
-};
-
 export const compileTokenList = async (): Promise<TokenList> => {
-  const catalog = await getCGTokenCatelog();
+  const catalog = await getCGTokenCatalog();
   const [uniList, sushiList, ownList] = await Promise.allSettled([
     fetchJsonWithTimeout<any>("https://tokens.uniswap.org/", TOKEN_LIST_FETCH_TIMEOUT_MS),
     fetchJsonWithTimeout<any>("https://token-list.sushi.com/", TOKEN_LIST_FETCH_TIMEOUT_MS),
@@ -252,12 +247,12 @@ const computeTokenListMemoryExpiry = () => {
 
 const loadTokenList = async (): Promise<TokenList> => {
   let cached = null;
-  let redisReadFailed = false;
+  let redisError: unknown = null;
 
   try {
     cached = await getCacheStrict(TOKEN_LIST_CACHE_KEY, TOKEN_LIST_REDIS_TIMEOUT_MS);
   } catch (error) {
-    redisReadFailed = true;
+    redisError = error;
     console.error("[error] [token-list] redis read failed", error);
   }
 
@@ -272,14 +267,21 @@ const loadTokenList = async (): Promise<TokenList> => {
     }
   }
 
-  // On a transient Redis error/timeout, keep serving the stale in-memory copy
-  // rather than stampeding external token-list fetches.
-  if (redisReadFailed && memoryTokenList) {
+  // On a transient Redis error/timeout while a stale in-memory copy exists, fail the
+  // refresh without stampeding external token-list fetches; SWR callers keep serving stale.
+  if (redisError && memoryTokenList) {
     tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
-    return memoryTokenList.value;
+    throw redisError;
   }
 
-  const compiled = await compileTokenList();
+  let compiled: TokenList;
+  try {
+    compiled = await compileTokenList();
+  } catch (error) {
+    tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
+    throw error;
+  }
+
   memoryTokenList = { value: compiled, expiresAt: computeTokenListMemoryExpiry() };
   tokenListRetryAfter = 0;
 
@@ -297,75 +299,39 @@ const loadTokenList = async (): Promise<TokenList> => {
   return compiled;
 };
 
-export const getTokenList = async (): Promise<TokenList> => {
+export const getTokenList = async ({ awaitRefresh = false } = {}): Promise<TokenList> => {
   const now = Date.now();
   if (memoryTokenList && now < memoryTokenList.expiresAt) {
     return memoryTokenList.value;
   }
 
   if (memoryTokenList) {
-    if (!inFlightTokenList && now >= tokenListRetryAfter) {
-      inFlightTokenList = loadTokenList()
-        .catch((error) => {
-          console.error("[error] [token-list] background refresh failed", error);
-          tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
-          return memoryTokenList!.value;
-        })
-        .finally(() => {
+    if (!inFlightTokenList && (awaitRefresh || now >= tokenListRetryAfter)) {
+      const refresh = loadTokenList().finally(() => {
+        if (inFlightTokenList === refresh) {
           inFlightTokenList = null;
-        });
+        }
+      });
+      // Attach a handler so background SWR refreshes never trigger unhandledRejection.
+      refresh.catch((error) => {
+        console.error("[error] [token-list] background refresh failed", error);
+      });
+      inFlightTokenList = refresh;
+    }
+    if (awaitRefresh) {
+      return inFlightTokenList!;
     }
     return memoryTokenList.value;
   }
 
   if (!inFlightTokenList) {
-    inFlightTokenList = loadTokenList().finally(() => {
-      inFlightTokenList = null;
+    const load = loadTokenList().finally(() => {
+      if (inFlightTokenList === load) {
+        inFlightTokenList = null;
+      }
     });
+    inFlightTokenList = load;
   }
 
   return inFlightTokenList;
-};
-
-export default async (res: Response) => {
-  try {
-    const cached = await getCache(TOKEN_LIST_CACHE_KEY, TOKEN_LIST_REDIS_TIMEOUT_MS);
-    if (cached) {
-      const { Body, ContentType } = cached;
-      res
-        .status(200)
-        .set({
-          "content-type": ContentType,
-          "Cache-Control": forEveryIntervalOf(3600),
-          "CDN-Cache-Control": forEveryIntervalOf(3600),
-        })
-        .send(Body);
-      return;
-    }
-
-    const tokenList = await getTokenList();
-    const payload = JSON.stringify(tokenList);
-
-    res
-      .status(200)
-      .set({
-        "content-type": "application/json",
-        "Cache-Control": forEveryIntervalOf(3600),
-        "CDN-Cache-Control": forEveryIntervalOf(3600),
-      })
-      .send(payload);
-    return;
-  } catch (error: unknown) {
-    console.error(`[error] [token-list]`);
-    console.error(error);
-    res
-      .status(500)
-      .set({
-        "content-type": "application/json",
-        "Cache-Control": "max-age=60, must-revalidate",
-        "CDN-Cache-Control": "max-age=60, must-revalidate",
-      })
-      .send(JSON.stringify({ tokens: {} }));
-    return;
-  }
 };
