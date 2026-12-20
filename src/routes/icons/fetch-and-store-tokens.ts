@@ -54,9 +54,19 @@ const fetchAndSaveTokenImage = async (key: string, imgUrl: string): Promise<"sav
   const exists = await doesFileExistInS3(key);
   if (exists) return "skipped";
 
-  const tokenImage = await fetchBufferWithTimeout(imgUrl.replace("/thumb/", "/large/"), TOKEN_IMAGE_FETCH_TIMEOUT_MS);
+  let tokenImage: Awaited<ReturnType<typeof fetchBufferWithTimeout>>;
+  try {
+    tokenImage = await fetchBufferWithTimeout(imgUrl.replace("/thumb/", "/large/"), TOKEN_IMAGE_FETCH_TIMEOUT_MS);
+  } catch (error) {
+    console.error(`[error] [fetch-and-store-tokens] fetch failed for ${imgUrl}`, error);
+    return "failed";
+  }
 
-  if (!isValidImage(tokenImage)) {
+  if (!tokenImage.ok) {
+    return "failed";
+  }
+
+  if (!tokenImage.contentType?.startsWith("image")) {
     return "skipped";
   }
 
@@ -71,8 +81,4 @@ const fetchAndSaveTokenImage = async (key: string, imgUrl: string): Promise<"sav
 
   console.log(`saved ${imgUrl}`);
   return "saved";
-};
-
-const isValidImage = (res: { contentType: string | null; ok: boolean }) => {
-  return !!(res.ok && res.contentType?.startsWith("image"));
 };

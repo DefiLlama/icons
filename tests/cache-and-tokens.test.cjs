@@ -236,6 +236,7 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
   let catalogReads = 0;
   let redisPayload = null;
   let redisShouldThrow = false;
+  let catalogShouldThrow = false;
 
   const RealDate = Date;
   class FakeDate extends RealDate {
@@ -250,6 +251,7 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
       "../utils/token-catalog": {
         getCGTokenCatalog: async () => {
           catalogReads++;
+          if (catalogShouldThrow) throw new Error("catalog outage");
           await new Promise((resolve) => setTimeout(resolve, 15));
           return {
             schemaVersion: 2,
@@ -343,10 +345,26 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
   );
   const awaitedFresh = await tokenListMod.getTokenList({ awaitRefresh: true });
   assert.equal(awaitedFresh.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+
+  // Opposite edge: awaitRefresh propagates refresh failures (both Redis timeout and catalog error)
+  // while ordinary SWR callers keep serving the expired snapshot without throwing.
+  now += 3600 * 1000 + 120_000;
+  redisShouldThrow = true;
+  await assert.rejects(() => tokenListMod.getTokenList({ awaitRefresh: true }), /redis get timed out/);
+  const swrOnRedisErr = await tokenListMod.getTokenList();
+  assert.equal(swrOnRedisErr.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+
+  redisShouldThrow = false;
+  redisPayload = null;
+  catalogShouldThrow = true;
+  await assert.rejects(() => tokenListMod.getTokenList({ awaitRefresh: true }), /catalog outage/);
+  const swrOnCatalogErr = await tokenListMod.getTokenList();
+  assert.equal(swrOnCatalogErr.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
 });
 
-test("fetch-and-store-tokens awaits fresh token list and reports S3 write failures with 500", async () => {
+test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures without aborting batch, and skips non-images", async () => {
   let saveShouldSucceed = true;
+  let fetchMode = "ok";
   const getTokenListCalls = [];
   const handler = loadTs(
     "src/routes/icons/fetch-and-store-tokens.ts",
@@ -359,19 +377,41 @@ test("fetch-and-store-tokens awaits fresh token list and reports S3 write failur
         getTokenList: async (opts) => {
           getTokenListCalls.push(opts);
           return {
-            tokens: { 1: { "0xabc": "https://assets.coingecko.com/coins/images/1/thumb/a.png" } },
-            gecko: { coinA: "https://assets.coingecko.com/coins/images/2/thumb/b.png" },
+            tokens: {
+              1: {
+                "0xabc": "https://assets.coingecko.com/coins/images/1/thumb/a.png",
+                "0xext": "https://example.com/other.png",
+              },
+            },
+            gecko: {
+              coinA: "https://assets.coingecko.com/coins/images/2/thumb/b.png",
+              coinB: "https://assets.coingecko.com/coins/images/3/thumb/c.png",
+            },
           };
         },
       },
       "../../utils/async-timeout": {
-        fetchBufferWithTimeout: async () => ({
-          buffer: Buffer.from("img"),
-          contentType: "image/png",
-          responseUrl: "https://assets.coingecko.com/coins/images/1/large/a.png",
-          ok: true,
-          status: 200,
-        }),
+        fetchBufferWithTimeout: async (url) => {
+          if (fetchMode === "mixed") {
+            if (url.includes("/1/")) throw new Error("network timeout");
+            if (url.includes("/2/")) {
+              return { buffer: Buffer.alloc(0), contentType: "text/plain", responseUrl: url, ok: false, status: 429 };
+            }
+            if (url.includes("/3/")) {
+              return { buffer: Buffer.from("img"), contentType: "image/png", responseUrl: url, ok: true, status: 200 };
+            }
+          }
+          if (fetchMode === "non-image") {
+            return { buffer: Buffer.from("<html/>"), contentType: "text/html", responseUrl: url, ok: true, status: 200 };
+          }
+          return {
+            buffer: Buffer.from("img"),
+            contentType: "image/png",
+            responseUrl: url,
+            ok: true,
+            status: 200,
+          };
+        },
       },
     },
     { process: { env: { ADMIN_AUTH: "secret" } } },
@@ -379,19 +419,34 @@ test("fetch-and-store-tokens awaits fresh token list and reports S3 write failur
 
   const authReq = { headers: { authorization: "Llama secret" } };
 
-  // Success path: returns 200 with summary and requests awaitRefresh: true.
+  // Success path: non-CoinGecko URL is skipped, 3 CoinGecko images saved, requests awaitRefresh: true.
   const okRes = makeMockRes();
   await handler(authReq, okRes);
   assert.equal(okRes.statusCode, 200);
-  assert.deepEqual({ ...okRes.body }, { processed: 2, saved: 2, failed: 0 });
+  assert.deepEqual({ ...okRes.body }, { processed: 4, saved: 3, failed: 0 });
   assert.equal(getTokenListCalls[0].awaitRefresh, true);
 
-  // Opposite edge: S3 write failures return 500 with failure count instead of claiming success.
+  // S3 write failures return 500 with failure count.
   saveShouldSucceed = false;
-  const failRes = makeMockRes();
-  await handler(authReq, failRes);
-  assert.equal(failRes.statusCode, 500);
-  assert.deepEqual({ ...failRes.body }, { processed: 2, saved: 0, failed: 2 });
+  const s3FailRes = makeMockRes();
+  await handler(authReq, s3FailRes);
+  assert.equal(s3FailRes.statusCode, 500);
+  assert.deepEqual({ ...s3FailRes.body }, { processed: 4, saved: 0, failed: 3 });
+
+  // Network exception + HTTP 429 count as individual failures and batch continues to save coinB.
+  saveShouldSucceed = true;
+  fetchMode = "mixed";
+  const mixedRes = makeMockRes();
+  await handler(authReq, mixedRes);
+  assert.equal(mixedRes.statusCode, 500);
+  assert.deepEqual({ ...mixedRes.body }, { processed: 4, saved: 1, failed: 2 });
+
+  // Opposite edge: 200 non-image content types remain skipped (200 with 0 failures).
+  fetchMode = "non-image";
+  const nonImageRes = makeMockRes();
+  await handler(authReq, nonImageRes);
+  assert.equal(nonImageRes.statusCode, 200);
+  assert.deepEqual({ ...nonImageRes.body }, { processed: 4, saved: 0, failed: 0 });
 });
 
 test("gecko and chain token routes hit Redis cache, honor platform/local tags, and coalesce misses", async () => {

@@ -247,12 +247,12 @@ const computeTokenListMemoryExpiry = () => {
 
 const loadTokenList = async (): Promise<TokenList> => {
   let cached = null;
-  let redisReadFailed = false;
+  let redisError: unknown = null;
 
   try {
     cached = await getCacheStrict(TOKEN_LIST_CACHE_KEY, TOKEN_LIST_REDIS_TIMEOUT_MS);
   } catch (error) {
-    redisReadFailed = true;
+    redisError = error;
     console.error("[error] [token-list] redis read failed", error);
   }
 
@@ -267,14 +267,21 @@ const loadTokenList = async (): Promise<TokenList> => {
     }
   }
 
-  // On a transient Redis error/timeout, keep serving the stale in-memory copy
-  // rather than stampeding external token-list fetches.
-  if (redisReadFailed && memoryTokenList) {
+  // On a transient Redis error/timeout while a stale in-memory copy exists, fail the
+  // refresh without stampeding external token-list fetches; SWR callers keep serving stale.
+  if (redisError && memoryTokenList) {
     tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
-    return memoryTokenList.value;
+    throw redisError;
   }
 
-  const compiled = await compileTokenList();
+  let compiled: TokenList;
+  try {
+    compiled = await compileTokenList();
+  } catch (error) {
+    tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
+    throw error;
+  }
+
   memoryTokenList = { value: compiled, expiresAt: computeTokenListMemoryExpiry() };
   tokenListRetryAfter = 0;
 
@@ -300,23 +307,30 @@ export const getTokenList = async ({ awaitRefresh = false } = {}): Promise<Token
 
   if (memoryTokenList) {
     if (!inFlightTokenList && (awaitRefresh || now >= tokenListRetryAfter)) {
-      inFlightTokenList = loadTokenList()
-        .catch((error) => {
-          console.error("[error] [token-list] background refresh failed", error);
-          tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
-          return memoryTokenList!.value;
-        })
-        .finally(() => {
+      const refresh = loadTokenList().finally(() => {
+        if (inFlightTokenList === refresh) {
           inFlightTokenList = null;
-        });
+        }
+      });
+      // Attach a handler so background SWR refreshes never trigger unhandledRejection.
+      refresh.catch((error) => {
+        console.error("[error] [token-list] background refresh failed", error);
+      });
+      inFlightTokenList = refresh;
     }
-    return awaitRefresh && inFlightTokenList ? inFlightTokenList : memoryTokenList.value;
+    if (awaitRefresh) {
+      return inFlightTokenList!;
+    }
+    return memoryTokenList.value;
   }
 
   if (!inFlightTokenList) {
-    inFlightTokenList = loadTokenList().finally(() => {
-      inFlightTokenList = null;
+    const load = loadTokenList().finally(() => {
+      if (inFlightTokenList === load) {
+        inFlightTokenList = null;
+      }
     });
+    inFlightTokenList = load;
   }
 
   return inFlightTokenList;
