@@ -22,7 +22,6 @@ const isOriginalTokenKey = (key: string) =>
 
 export async function cleanupOriginals(redis: Redis, apply: boolean, concurrency = DEFAULT_CONCURRENCY) {
   const counts = { checked: 0, verified: 0, removed: 0, unavailable: 0, mismatch: 0, invalid: 0, changed: 0 };
-  const seen = new Set<string>();
   const workerLimit = Math.max(1, Math.floor(concurrency));
   let cursor = "0";
 
@@ -77,22 +76,27 @@ export async function cleanupOriginals(redis: Redis, apply: boolean, concurrency
     const [next, keys] = await redis.scan(cursor, "MATCH", "token/*", "COUNT", 200);
     cursor = next;
 
-    const batch: string[] = [];
-    for (const key of keys) {
-      if (seen.has(key) || !isOriginalTokenKey(key)) continue;
-      seen.add(key);
-      batch.push(key);
-    }
+    // Deduplicate only within the current SCAN page to avoid same-batch worker races while keeping memory O(1).
+    const batch = Array.from(new Set(keys)).filter(isOriginalTokenKey);
     if (!batch.length) continue;
 
     let index = 0;
+    let firstError: unknown = null;
     const workers = Array.from({ length: Math.min(workerLimit, batch.length) }, async () => {
-      while (index < batch.length) {
+      while (!firstError && index < batch.length) {
         const key = batch[index++];
-        await processKey(key);
+        try {
+          await processKey(key);
+        } catch (error) {
+          firstError ??= error;
+        }
       }
     });
     await Promise.all(workers);
+    if (firstError) {
+      console.error("Cleanup aborted after partial progress", counts);
+      throw firstError;
+    }
   } while (cursor !== "0");
 
   return counts;

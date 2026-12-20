@@ -828,7 +828,7 @@ test("fetchBufferWithTimeout enforces maxBytes for both content-length and strea
   assert.deepEqual(okResult.buffer, Buffer.from([1, 2, 3, 4, 5]));
 });
 
-test("original cleanup verifies both cache formats, deduplicates SCAN keys, and removes unchanged originals by SHA-1", async () => {
+test("original cleanup verifies formats, bounds S3 concurrency, handles disappeared keys, and drains workers on Redis failure", async () => {
   const crypto = require("crypto");
   const codec = loadTs("src/utils/cache-entry.ts", {});
   const body = Buffer.from([0xff, 0, 0x80, 0x33]);
@@ -845,11 +845,14 @@ test("original cleanup verifies both cache formats, deduplicates SCAN keys, and 
     ["token/10/invalid-type", Buffer.from(JSON.stringify({ Body: body.toString("base64"), ContentType: 42 }))],
     ["token/10/tagged", codec.encodeCacheEntry(body, "image/png", "P")],
     ["token/10/changed", binary],
+    ["token/10/vanished", binary],
     ["icons/tokens/1/0xabc-w-32", binary],
     ["token/1/extra/path", binary],
     ["token/list/metadata", binary],
   ]);
   const reads = [];
+  let activeS3 = 0;
+  let maxActiveS3 = 0;
   const { cleanupOriginals } = loadTs("src/scripts/cleanup-originals.ts", {
     "dotenv/config": {},
     crypto,
@@ -857,11 +860,19 @@ test("original cleanup verifies both cache formats, deduplicates SCAN keys, and 
     "../utils/cache-entry": codec,
     "../utils/s3-client": {
       async getFileFromS3(key) {
+        activeS3++;
+        maxActiveS3 = Math.max(maxActiveS3, activeS3);
         reads.push(key);
-        if (key === "token/10/missing") return null;
-        if (key === "token/10/different") return { Body: Buffer.from([1, 2, 3, 4]) };
-        if (key === "token/10/changed") store.set(key, legacy);
-        return { Body: body };
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          if (key === "token/10/missing") return null;
+          if (key === "token/10/different") return { Body: Buffer.from([1, 2, 3, 4]) };
+          if (key === "token/10/changed") store.set(key, legacy);
+          if (key === "token/10/vanished") store.delete(key);
+          return { Body: body };
+        } finally {
+          activeS3--;
+        }
       },
     },
   });
@@ -870,8 +881,8 @@ test("original cleanup verifies both cache formats, deduplicates SCAN keys, and 
       assert.equal(match, "MATCH");
       assert.equal(pattern, "token/*");
       const keys = [...store.keys()];
-      // Repeat token/1/0xabc and token/10/missing across pages to verify SCAN deduplication.
-      return cursor === "0" ? ["42", keys.slice(2)] : ["0", [...keys.slice(0, 2), "token/10/missing", "token/1/0xabc"]];
+      // Duplicate a key within the same SCAN page to verify per-page dedupe without unbounded state.
+      return cursor === "0" ? ["42", [...keys.slice(2), "token/10/missing"]] : ["0", [...keys.slice(0, 2), "token/1/0xabc"]];
     },
     async getBuffer(key) {
       return store.get(key);
@@ -889,34 +900,86 @@ test("original cleanup verifies both cache formats, deduplicates SCAN keys, and 
     },
   };
 
-  const dry = await cleanupOriginals(redis, false, 4);
-  assert.equal(dry.verified, 4);
+  const dry = await cleanupOriginals(redis, false, 2);
+  assert.equal(dry.verified, 5);
   assert.equal(dry.removed, 0);
-  assert.equal(store.size, 13);
+  assert.equal(maxActiveS3, 2);
   assert.deepEqual([...reads].sort(), [
     "token/0/usd coin",
     "token/1/0xabc",
     "token/10/changed",
     "token/10/different",
     "token/10/missing",
+    "token/10/vanished",
     "token/gecko/bitcoin",
   ]);
 
   store.set("token/10/changed", binary);
-  const applied = await cleanupOriginals(redis, true, 4);
+  store.set("token/10/vanished", binary);
+  maxActiveS3 = 0;
+  const applied = await cleanupOriginals(redis, true, 2);
+  assert.equal(maxActiveS3, 2);
   assert.deepEqual({ ...applied }, {
-    checked: 9,
-    verified: 4,
+    checked: 10,
+    verified: 5,
     removed: 3,
     unavailable: 1,
     mismatch: 1,
     invalid: 3,
-    changed: 1,
+    changed: 2,
   });
   assert.equal(store.has("token/1/0xabc"), false);
   assert.equal(store.has("token/gecko/bitcoin"), false);
   assert.equal(store.has("token/0/usd coin"), false);
   assert.equal(store.has("token/1/has space"), true);
+  assert.equal(store.has("token/10/vanished"), false);
   assert.equal(store.get("token/10/changed"), legacy);
-  assert.equal(store.size, 10);
+
+  // Mid-batch Redis error stops dispatching new keys and waits for in-flight workers to settle before rejecting.
+  let inFlightWorkers = 0;
+  let activeWhenRejected = -1;
+  const startedKeys = [];
+  const { cleanupOriginals: cleanupWithErr } = loadTs("src/scripts/cleanup-originals.ts", {
+    "dotenv/config": {},
+    crypto,
+    ioredis: class {},
+    "../utils/cache-entry": codec,
+    "../utils/s3-client": {
+      async getFileFromS3(key) {
+        inFlightWorkers++;
+        startedKeys.push(key);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, key.endsWith("slow") ? 30 : 5));
+          return { Body: body };
+        } finally {
+          inFlightWorkers--;
+        }
+      },
+    },
+  });
+  const failingRedis = {
+    async scan() {
+      return ["0", ["token/1/slow", "token/1/fail", "token/1/never1", "token/1/never2"]];
+    },
+    async getBuffer() {
+      return binary;
+    },
+    async eval(_s, _n, key) {
+      if (key === "token/1/fail") throw new Error("redis write failed");
+      return 1;
+    },
+  };
+  await assert.rejects(
+    async () => {
+      try {
+        await cleanupWithErr(failingRedis, true, 2);
+      } catch (err) {
+        activeWhenRejected = inFlightWorkers;
+        throw err;
+      }
+    },
+    /redis write failed/,
+  );
+  assert.equal(activeWhenRejected, 0, "in-flight workers must settle before rejecting");
+  assert.deepEqual(startedKeys.sort(), ["token/1/fail", "token/1/slow"]);
 });
