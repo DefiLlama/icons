@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { isAuthorizedAdmin } from "../../utils/admin-auth";
 import { doesFileExistInS3, saveFileToS3 } from "../../utils/s3-client";
 import { getTokenList } from "../token-list";
 import { fetchBufferWithTimeout } from "../../utils/async-timeout";
@@ -6,8 +7,7 @@ import { fetchBufferWithTimeout } from "../../utils/async-timeout";
 const TOKEN_IMAGE_FETCH_TIMEOUT_MS = 8000;
 
 export default async (req: Request, res: Response) => {
-  const { authorization } = req.headers;
-  if (authorization !== "Llama " + process.env.ADMIN_AUTH) {
+  if (!isAuthorizedAdmin(req.headers.authorization)) {
     return res.status(403).send("UNAUTHORIZED");
   }
 

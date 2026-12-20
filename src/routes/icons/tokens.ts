@@ -6,6 +6,7 @@ import {
   findAssetPath,
   getCacheKey,
   getImage,
+  isSafePathSegment,
   resizeImage,
   resizeImageBuffer,
 } from "../../utils/image-resize";
@@ -22,7 +23,9 @@ const GECKO_PLATFORM_CACHE_TAG = "P";
 const GECKO_FALLBACK_CACHE_TAG = "G";
 const GECKO_NO_PLATFORM_CACHE_TAG = "G0";
 const GECKO_FALLBACK_CACHE_TTL_SECONDS = 10 * 60;
+const chainIdPattern = /^\d+$/;
 const geckoIdPattern = /^[a-z0-9._-]+$/;
+const isValidGeckoId = (value: string) => value !== "." && value !== ".." && geckoIdPattern.test(value);
 
 const chainIconUrls: { [chainId: number]: string } = {
   1: "ethereum",
@@ -393,7 +396,7 @@ const resolveGeckoPreferredRender = async (
 
 const serveGeckoTokenIcon = async (req: Request, res: Response, rawGeckoId: string) => {
   const geckoId = normalizeGeckoId(rawGeckoId);
-  if (!geckoIdPattern.test(geckoId)) {
+  if (!isValidGeckoId(geckoId)) {
     return sendBadRequest(res);
   }
 
@@ -458,6 +461,10 @@ export const geckoTokensHandler = async (req: Request, res: Response) => {
 export default async (req: Request, res: Response) => {
   try {
     const { chainId, tokenAddress } = req.params;
+    if (!chainIdPattern.test(chainId) || !isSafePathSegment(tokenAddress)) {
+      return sendBadRequest(res);
+    }
+
     const normalizedTokenAddress = tokenAddress.toLowerCase();
 
     if (blacklistedTokens.includes(normalizedTokenAddress)) {
@@ -471,7 +478,7 @@ export default async (req: Request, res: Response) => {
 
     const localChain = findLocalChainTokenAsset(chainId, normalizedTokenAddress);
     const rawGeckoId = chainId === "0" ? normalizeGeckoId(tokenAddress) : null;
-    const geckoId = rawGeckoId && geckoIdPattern.test(rawGeckoId) ? rawGeckoId : null;
+    const geckoId = rawGeckoId && isValidGeckoId(rawGeckoId) ? rawGeckoId : null;
     const localGecko = !localChain && geckoId ? findLocalGeckoTokenAsset(geckoId) : null;
 
     const needsTokenList = !localChain && !localGecko && Boolean(geckoId);

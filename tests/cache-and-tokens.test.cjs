@@ -370,6 +370,7 @@ test("fetch-and-store-tokens awaits fresh list, counts S3/HTTP/network failures 
   const handler = loadTs(
     "src/routes/icons/fetch-and-store-tokens.ts",
     {
+      "../../utils/admin-auth": loadTs("src/utils/admin-auth.ts", { crypto: require("crypto") }, { process: { env: { ADMIN_AUTH: "secret" } } }),
       "../../utils/s3-client": {
         doesFileExistInS3: async () => false,
         saveFileToS3: async () => saveShouldSucceed,
@@ -483,6 +484,7 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
     "../../utils/image-resize": {
       extractParams: () => ({ width: 48, height: 48, fit: "contain", format: "webp" }),
       getCacheKey: (req) => req.originalUrl.replace(/^\//, ""),
+      isSafePathSegment: (v) => v.length > 0 && v !== "." && v !== ".." && !/[\\/\0]/.test(v),
       findAssetPath: (id, root) =>
         hasLocalGeckoFile && root === "assets/tokens/gecko" && id === "my-coin" ? "assets/tokens/gecko/my-coin.png" : null,
       getImage: async (id, root) => ({ kind: "local", id, root }),
@@ -613,6 +615,7 @@ test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platf
     "../../utils/image-resize": {
       extractParams: () => ({ width: 48, height: 48, fit: "contain", format: "webp" }),
       getCacheKey: (req) => req.originalUrl.replace(/^\//, ""),
+      isSafePathSegment: (v) => v.length > 0 && v !== "." && v !== ".." && !/[\\/\0]/.test(v),
       findAssetPath: () => null,
       getImage: async () => null,
       fetchRemoteImageBuffer: async (url) => {
@@ -982,4 +985,141 @@ test("original cleanup verifies formats, bounds S3 concurrency, handles disappea
   );
   assert.equal(activeWhenRejected, 0, "in-flight workers must settle before rejecting");
   assert.deepEqual(startedKeys.sort(), ["token/1/fail", "token/1/slow"]);
+});
+
+test("security hardening blocks Host header key hijack, missing ADMIN_AUTH bypass, traversal params, and non-HTTPS/private fetches", async () => {
+  const crypto = require("crypto");
+
+  // 1. Fail-closed admin auth when ADMIN_AUTH is missing, empty, or mismatched.
+  for (const env of [{}, { ADMIN_AUTH: "" }, { ADMIN_AUTH: "   " }]) {
+    const { isAuthorizedAdmin } = loadTs("src/utils/admin-auth.ts", { crypto }, { process: { env } });
+    assert.equal(isAuthorizedAdmin("Llama undefined"), false);
+    assert.equal(isAuthorizedAdmin("Llama "), false);
+    assert.equal(isAuthorizedAdmin(undefined), false);
+  }
+  {
+    const { isAuthorizedAdmin } = loadTs("src/utils/admin-auth.ts", { crypto }, { process: { env: { ADMIN_AUTH: "top-secret" } } });
+    assert.equal(isAuthorizedAdmin("Llama wrong"), false);
+    assert.equal(isAuthorizedAdmin("Llama top-secre"), false);
+    assert.equal(isAuthorizedAdmin("Llama top-secret"), true);
+  }
+
+  // 2. Host header injection and protocol-relative URLs cannot hijack cache keys; remote fetch blocks http:// and private IPs.
+  const fetchedUrls = [];
+  const imageResize = loadTs("src/utils/image-resize.ts", {
+    dotenv: { config() {} },
+    fs: { existsSync: () => false, readdirSync: () => [], readFileSync: () => "{}" },
+    path,
+    sharp: Object.assign(
+      () => ({ metadata: async () => ({ format: "png" }) }),
+      {
+        cache() {},
+        concurrency() {},
+        fit: { contain: "contain", cover: "cover", fill: "fill", inside: "inside", outside: "outside" },
+      },
+    ),
+    "./cache-client": {
+      getCache: async () => null,
+      setCache: async () => true,
+      sluggify: (s) =>
+        decodeURIComponent(s)
+          .toLowerCase()
+          .replace(/[^\w/]+/g, "-")
+          .replace(/^-+/, "")
+          .replace(/-+$/, ""),
+    },
+    "./cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "./async-timeout": {
+      fetchBufferWithTimeout: async (url) => {
+        fetchedUrls.push(url);
+        return { buffer: Buffer.from("png"), contentType: "image/png", responseUrl: url, ok: true, status: 200 };
+      },
+    },
+  });
+
+  const spoofedHostReq = {
+    protocol: "https",
+    originalUrl: "/icons/protocols/aave?w=48&h=48",
+    url: "/icons/protocols/aave?w=48&h=48",
+    params: { category: "protocols", name: "aave" },
+    get: (h) => (h.toLowerCase() === "host" ? "evil.com/token-list-v7#" : undefined),
+  };
+  assert.equal(imageResize.getCacheKey(spoofedHostReq), "icons/protocols/aave-w-48-h-48");
+  assert.equal(imageResize.getCacheKey(makeMockReq("//evil.com/token-list-v7")), null);
+  assert.equal(imageResize.getCacheKey(makeMockReq("/\\evil.com/token-list-v7")), null);
+
+  // Traversal :name on /icons/:category/:name returns 400.
+  const dotDotRes = makeMockRes();
+  await imageResize.handleImageResize(makeMockReq("/icons/protocols/..", { category: "protocols", name: ".." }), dotDotRes);
+  assert.equal(dotDotRes.statusCode, 400);
+
+  // Remote image fetches reject plaintext http:// and private/loopback/metadata hosts, but allow public https://.
+  for (const blocked of [
+    "http://assets.coingecko.com/logo.png",
+    "https://127.0.0.1/logo.png",
+    "https://localhost/logo.png",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/internal.png",
+    "https://192.168.1.1/logo.png",
+    "https://[::1]/logo.png",
+  ]) {
+    assert.equal(await imageResize.fetchRemoteImageBuffer(blocked), null, `expected ${blocked} to be rejected`);
+  }
+  assert.equal(fetchedUrls.length, 0);
+  const okRemote = await imageResize.fetchRemoteImageBuffer("https://assets.coingecko.com/coins/1/thumb/a.png");
+  assert.ok(okRemote);
+  assert.deepEqual(fetchedUrls, ["https://assets.coingecko.com/coins/1/large/a.png"]);
+
+  // 3. Token routes reject non-numeric chainId, traversal tokenAddress, and . / .. geckoIds before touching S3 or Redis.
+  let s3Touched = 0;
+  let redisTouched = 0;
+  const tokensMod = loadTs("src/routes/icons/tokens.ts", {
+    crypto,
+    fs: { existsSync: () => false, readdirSync: () => [], readFileSync: () => Buffer.alloc(0) },
+    "../../utils/image-resize": imageResize,
+    "../../utils/cache-client": {
+      getCache: async () => {
+        redisTouched++;
+        return null;
+      },
+      setCache: async () => true,
+    },
+    "../../utils/s3-client": {
+      getFileFromS3: async () => {
+        s3Touched++;
+        return null;
+      },
+      saveFileToS3: async () => true,
+    },
+    "../../utils/cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "../token-list": { getTokenList: async () => ({ tokens: {}, gecko: {}, geckoPlatforms: {} }) },
+  });
+
+  for (const params of [
+    { chainId: "../secret", tokenAddress: "0xabc" },
+    { chainId: "eth", tokenAddress: "0xabc" },
+    { chainId: "1", tokenAddress: ".." },
+    { chainId: "1", tokenAddress: "." },
+    { chainId: "1", tokenAddress: "../other" },
+    { chainId: "1", tokenAddress: "a\\b" },
+  ]) {
+    const res = makeMockRes();
+    await tokensMod.default(makeMockReq(`/icons/tokens/${encodeURIComponent(params.chainId)}/${encodeURIComponent(params.tokenAddress)}`, params), res);
+    assert.equal(res.statusCode, 400);
+  }
+  for (const badGecko of [".", "..", "../etc"]) {
+    const res = makeMockRes();
+    await tokensMod.geckoTokensHandler(makeMockReq(`/icons/tokens/gecko/${encodeURIComponent(badGecko)}`, { geckoId: badGecko }), res);
+    assert.equal(res.statusCode, 400);
+  }
+  assert.equal(s3Touched, 0);
+  assert.equal(redisTouched, 0);
 });

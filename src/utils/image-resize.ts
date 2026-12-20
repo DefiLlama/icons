@@ -63,7 +63,14 @@ export function formatCanonicalQuery(searchParams: URLSearchParams): string {
   return parts.length > 0 ? `?${parts.join("&")}` : "";
 }
 
-const parseRequestUrl = (req: Request) => new URL(`${req.protocol}://${req.get("host") || "localhost"}${req.originalUrl}`);
+// Never interpolate req.get("host") so a crafted Host header cannot hijack url.pathname / Redis cache keys.
+const parseRequestUrl = (req: Request) => {
+  const raw = req.originalUrl;
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+    throw new Error(`Invalid request URL: ${raw}`);
+  }
+  return new URL(raw, "http://localhost");
+};
 
 export function extractParams(req: Request): ResizeParams {
   return extractParamsFromSearchParams(parseRequestUrl(req).searchParams);
@@ -186,7 +193,8 @@ export const ASSETS_ROOT_MAP: { [key: string]: `assets/${string}` | undefined } 
   "stocks": "assets/stocks",
 };
 
-const isSafePathSegment = (value: string) => value.length > 0 && value !== "." && value !== ".." && !/[\\/]/.test(value);
+export const isSafePathSegment = (value: string) =>
+  value.length > 0 && value !== "." && value !== ".." && !/[\\/\0]/.test(value);
 const EQUITY_ASSETS_ROOT = path.join("assets/equities", "US");
 const EQUITY_FLAGS_ROOT = path.join("assets/equities", "flags");
 const EQUITY_LOGO_ALIASES: Record<string, string> = {
@@ -396,6 +404,15 @@ export const handleRwaAssetImageResize = async (req: Request, res: Response) => 
 export const handleImageResize = async (req: Request, res: Response) => {
   try {
     const { category, name } = req.params;
+    if (!isSafePathSegment(name)) {
+      return res
+        .status(400)
+        .set({
+          "Cache-Control": MAX_AGE_1_YEAR,
+          "CDN-Cache-Control": MAX_AGE_1_YEAR,
+        })
+        .send("BAD REQUEST");
+    }
     const Key = getCacheKey(req);
 
     if (!Object.hasOwn(ASSETS_ROOT_MAP, category)) {
@@ -465,12 +482,31 @@ export function findAssetPath(src: string, assetsRoot: string): string | null {
   return index.byBaseName.get(src.toLowerCase()) ?? index.byFileName.get(src) ?? null;
 }
 
+const isBlockedRemoteHost = (hostname: string) => {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host.startsWith("127.") ||
+    host.startsWith("10.") ||
+    host.startsWith("169.254.") ||
+    host.startsWith("192.168.") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    host.startsWith("fc") ||
+    host.startsWith("fd") ||
+    host.startsWith("fe80:")
+  );
+};
+
 export const fetchRemoteImageBuffer = async (src: string): Promise<{ buffer: Buffer; format: string } | null> => {
   try {
-    if (!src.startsWith("http")) {
+    const parsedUrl = new URL(src);
+    if (parsedUrl.protocol !== "https:" || isBlockedRemoteHost(parsedUrl.hostname)) {
       return null;
     }
-    if (blacklistedDomains.some((domain) => src.toLowerCase().includes(domain.toLowerCase()))) {
+    if (blacklistedDomains.some((domain) => parsedUrl.hostname.toLowerCase().includes(domain.toLowerCase()))) {
       return null;
     }
     const url = src.replace("/thumb/", "/large/");
@@ -500,7 +536,7 @@ export const getImage = async (src: string, assetsRoot?: string) => {
       const image = sharp(srcPath);
       await image.metadata();
       return image;
-    } else if (src.startsWith("http")) {
+    } else if (src.startsWith("https://")) {
       const remote = await fetchRemoteImageBuffer(src);
       return remote ? sharp(remote.buffer, SHARP_REMOTE_INPUT_OPTIONS) : null;
     } else {
