@@ -110,7 +110,7 @@ const shutdown = (signal: string) => {
   const forceExit = setTimeout(() => process.exit(1), 5000);
   forceExit.unref();
   server.close(async () => {
-    await closeCache();
+    await Promise.allSettled([closeCache(), Sentry.close(2000)]);
     process.exit(0);
   });
 };

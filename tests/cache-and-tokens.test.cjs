@@ -520,32 +520,54 @@ test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platf
     },
   });
 
-  // 1. Platform lookup fails -> raw gecko fallback cached under tag "G" with 600s TTL.
+  // 1. Platform lookup fails -> raw gecko fallback cached under tag "G" with 600s Redis TTL and 10m HTTP/CDN headers.
   const r1 = makeMockRes();
   await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r1);
   assert.equal(r1.statusCode, 200);
   assert.equal(r1.body.toString(), "resized:remote:https://example.com/flaky-gecko.png");
+  assert.equal(r1.headers["Cache-Control"], "public, max-age=600");
+  assert.equal(r1.headers["CDN-Cache-Control"], "public, max-age=600");
   assert.equal(setCalls[0].Tag, "G");
   assert.equal(setCalls[0].ttl, 600);
 
-  // While cached, subsequent request hits the short-lived fallback rather than thrashing upstream.
+  // While cached, subsequent request hits the short-lived fallback and still emits 10m HTTP/CDN headers.
   platformAvailable = true;
   const r2 = makeMockRes();
   await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r2);
   assert.equal(r2.body.toString(), "resized:remote:https://example.com/flaky-gecko.png");
+  assert.equal(r2.headers["Cache-Control"], "public, max-age=600");
+  assert.equal(r2.headers["CDN-Cache-Control"], "public, max-age=600");
 
-  // Once the 600s fallback TTL expires, platform lookup recovers and caches under tag "P" with default TTL.
+  // Same short HTTP/CDN headers apply on /icons/tokens/0/:geckoId for both fresh and cached G fallbacks.
+  platformAvailable = false;
+  const r0Fresh = makeMockRes();
+  await tokensMod.default(makeMockReq("/icons/tokens/0/flaky-coin", { chainId: "0", tokenAddress: "flaky-coin" }), r0Fresh);
+  assert.equal(r0Fresh.statusCode, 200);
+  assert.equal(r0Fresh.headers["Cache-Control"], "public, max-age=600");
+  assert.equal(r0Fresh.headers["CDN-Cache-Control"], "public, max-age=600");
+  const r0Cached = makeMockRes();
+  await tokensMod.default(makeMockReq("/icons/tokens/0/flaky-coin", { chainId: "0", tokenAddress: "flaky-coin" }), r0Cached);
+  assert.equal(r0Cached.statusCode, 200);
+  assert.equal(r0Cached.headers["Cache-Control"], "public, max-age=600");
+  assert.equal(r0Cached.headers["CDN-Cache-Control"], "public, max-age=600");
+
+  // Once the 600s fallback TTL expires, platform lookup recovers and caches under tag "P" with 1-year HTTP/CDN headers.
+  platformAvailable = true;
   redisStore.delete("icons/tokens/gecko/flaky-coin");
   const r3 = makeMockRes();
   await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r3);
   assert.equal(r3.body.toString(), "resized:remote:https://example.com/flaky-platform.png");
+  assert.equal(r3.headers["Cache-Control"], "public, max-age=31536000");
+  assert.equal(r3.headers["CDN-Cache-Control"], "public, max-age=31536000");
   assert.equal(setCalls.at(-1).Tag, "P");
   assert.equal(setCalls.at(-1).ttl, undefined);
 
-  // 2. Coin with no platform mapping caches under "G0" (default TTL), then upgrades immediately once catalog adds a platform.
+  // 2. Coin with no platform mapping caches under "G0" (default TTL + 1-year headers), then upgrades once catalog adds a platform.
   const r4 = makeMockRes();
   await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/later-platform", { geckoId: "later-platform" }), r4);
   assert.equal(r4.body.toString(), "resized:remote:https://example.com/later-gecko.png");
+  assert.equal(r4.headers["Cache-Control"], "public, max-age=31536000");
+  assert.equal(r4.headers["CDN-Cache-Control"], "public, max-age=31536000");
   assert.equal(setCalls.at(-1).Tag, "G0");
   assert.equal(setCalls.at(-1).ttl, undefined);
 

@@ -200,6 +200,7 @@ type RenderedTokenResult =
       status: 200;
       contentType: string;
       payload: Buffer;
+      cacheControl: string;
     }
   | {
       status: 404;
@@ -350,13 +351,16 @@ const sendServerError = (res: Response) =>
     })
     .send("ERROR");
 
-const sendImage = (res: Response, contentType: string, payload: Buffer) =>
+const getCacheControlForTag = (tag?: string) =>
+  tag === GECKO_FALLBACK_CACHE_TAG ? MAX_AGE_10_MINUTES : MAX_AGE_1_YEAR;
+
+const sendImage = (res: Response, contentType: string, payload: Buffer, cacheControl = MAX_AGE_1_YEAR) =>
   res
     .status(200)
     .set({
       "Content-Type": contentType,
-      "Cache-Control": MAX_AGE_1_YEAR,
-      "CDN-Cache-Control": MAX_AGE_1_YEAR,
+      "Cache-Control": cacheControl,
+      "CDN-Cache-Control": cacheControl,
     })
     .send(payload);
 
@@ -393,7 +397,7 @@ const renderLocalTokenAsset = async (
   }
   const { contentType, payload } = await resizeImage(resizeParams, localImage);
   await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: asset.tag });
-  return { status: 200, contentType, payload };
+  return { status: 200, contentType, payload, cacheControl: MAX_AGE_1_YEAR };
 };
 
 const getGeckoFallbackCacheMeta = (hasPlatformTokens: boolean) => ({
@@ -417,7 +421,7 @@ const resolveGeckoPreferredRender = async (
   if (platformTokenIcon) {
     const { contentType, payload } = await resizeResolvedTokenIcon(resizeParams, platformTokenIcon);
     await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: GECKO_PLATFORM_CACHE_TAG });
-    return { status: 200, contentType, payload };
+    return { status: 200, contentType, payload, cacheControl: MAX_AGE_1_YEAR };
   }
 
   return null;
@@ -442,7 +446,7 @@ const serveGeckoTokenIcon = async (req: Request, res: Response, rawGeckoId: stri
   const hasPlatformTokens = (tokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0;
 
   if (cached && isCacheEntryFresh(cached.Tag, localAsset, true, hasPlatformTokens)) {
-    return sendImage(res, cached.ContentType, cached.Body);
+    return sendImage(res, cached.ContentType, cached.Body, getCacheControlForTag(cached.Tag));
   }
 
   const resizeParams = extractParams(req);
@@ -465,14 +469,14 @@ const serveGeckoTokenIcon = async (req: Request, res: Response, rawGeckoId: stri
     const { tag, ttl } = getGeckoFallbackCacheMeta(activeHasPlatforms);
     const { contentType, payload } = await resizeImageBuffer(resizeParams, rawGeckoBuffer);
     await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: tag }, ttl);
-    return { status: 200, contentType, payload };
+    return { status: 200, contentType, payload, cacheControl: getCacheControlForTag(tag) };
   });
 
   if (rendered.status === 404) {
     return sendNotFound(res, rendered.cacheControl);
   }
 
-  return sendImage(res, rendered.contentType, rendered.payload);
+  return sendImage(res, rendered.contentType, rendered.payload, rendered.cacheControl);
 };
 
 export const geckoTokensHandler = async (req: Request, res: Response) => {
@@ -515,7 +519,7 @@ export default async (req: Request, res: Response) => {
     const hasPlatformTokens = geckoId ? (tokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0 : false;
 
     if (cached && isCacheEntryFresh(cached.Tag, localAsset, Boolean(geckoId), hasPlatformTokens)) {
-      return sendImage(res, cached.ContentType, cached.Body);
+      return sendImage(res, cached.ContentType, cached.Body, getCacheControlForTag(cached.Tag));
     }
 
     const resizeParams = extractParams(req);
@@ -584,14 +588,19 @@ export default async (req: Request, res: Response) => {
       const activeHasPlatforms = geckoId ? (activeTokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0 : false;
       const cacheMeta = geckoId ? getGeckoFallbackCacheMeta(activeHasPlatforms) : { tag: undefined, ttl: undefined };
       await setCache({ Key: cacheKey, Body: _payload, ContentType: _contentType, Tag: cacheMeta.tag }, cacheMeta.ttl);
-      return { status: 200, contentType: _contentType, payload: _payload };
+      return {
+        status: 200,
+        contentType: _contentType,
+        payload: _payload,
+        cacheControl: getCacheControlForTag(cacheMeta.tag),
+      };
     });
 
     if (rendered.status === 404) {
       return sendNotFound(res, rendered.cacheControl);
     }
 
-    return sendImage(res, rendered.contentType, rendered.payload);
+    return sendImage(res, rendered.contentType, rendered.payload, rendered.cacheControl);
   } catch (error) {
     console.error(`[error] [tokensHandler] ${req.originalUrl}`, error);
     if (!res.headersSent) {
