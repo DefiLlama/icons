@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from "dns";
 import https from "https";
 import { isIP, type LookupFunction } from "net";
 
-export const DEFAULT_MAX_FETCH_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_FETCH_BYTES = 10 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 3;
 
 const isPrivateIpv4Octets = (a: number, b: number): boolean => {
@@ -45,7 +45,7 @@ const expandIpv6 = (raw: string): number[] | null => {
   return groups;
 };
 
-export const isPrivateIp = (address: string): boolean => {
+const isPrivateIp = (address: string): boolean => {
   const normalized = address.replace(/^\[|\]$/g, "").split("%")[0];
   const family = isIP(normalized);
   if (family === 4) {
@@ -132,7 +132,7 @@ const publicHttpsAgent = new https.Agent({
   timeout: 15_000,
 });
 
-export type FetchBufferResult = {
+type FetchBufferResult = {
   buffer: Buffer;
   contentType: string | null;
   responseUrl: string;

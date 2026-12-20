@@ -783,17 +783,19 @@ test("fetchBufferWithTimeout enforces maxBytes, bounded sockets, immediate error
     ["ula6.example.com", [{ address: "fd12:3456::1", family: 6 }]],
   ]);
   const requestedUrls = [];
-  const agentOptionsList = [];
+  const createdAgents = [];
+  const requestAgents = [];
   let mockHandler;
 
   const mockHttps = {
     Agent: class MockAgent {
       constructor(opts) {
-        agentOptionsList.push(opts);
         this.options = opts;
+        createdAgents.push(this);
       }
     },
     request(url, options, cb) {
+      requestAgents.push(options.agent);
       const req = new EventEmitter();
       req.destroyed = false;
       req.destroy = () => {
@@ -847,12 +849,13 @@ test("fetchBufferWithTimeout enforces maxBytes, bounded sockets, immediate error
   });
 
   // Agent bounds per-host, global total, and idle sockets explicitly.
-  assert.equal(agentOptionsList.length, 1);
-  assert.equal(agentOptionsList[0].keepAlive, true);
-  assert.ok(Number.isFinite(agentOptionsList[0].maxSockets) && agentOptionsList[0].maxSockets > 0);
-  assert.ok(Number.isFinite(agentOptionsList[0].maxTotalSockets) && agentOptionsList[0].maxTotalSockets >= agentOptionsList[0].maxSockets);
-  assert.ok(Number.isFinite(agentOptionsList[0].maxFreeSockets) && agentOptionsList[0].maxFreeSockets > 0);
-  assert.ok(Number.isFinite(agentOptionsList[0].timeout) && agentOptionsList[0].timeout > 0);
+  assert.equal(createdAgents.length, 1);
+  const agentOpts = createdAgents[0].options;
+  assert.equal(agentOpts.keepAlive, true);
+  assert.ok(Number.isFinite(agentOpts.maxSockets) && agentOpts.maxSockets > 0);
+  assert.ok(Number.isFinite(agentOpts.maxTotalSockets) && agentOpts.maxTotalSockets >= agentOpts.maxSockets);
+  assert.ok(Number.isFinite(agentOpts.maxFreeSockets) && agentOpts.maxFreeSockets > 0);
+  assert.ok(Number.isFinite(agentOpts.timeout) && agentOpts.timeout > 0);
 
   // Valid public domains starting with fc / fd are NOT falsely rejected by IPv6 rules.
   let okSpec;
@@ -942,6 +945,8 @@ test("fetchBufferWithTimeout enforces maxBytes, bounded sockets, immediate error
     assert.equal(spec.req.destroyed, true, `expected redirect request destroyed for ${url}`);
     assert.equal(spec.resumed, false, `expected redirect response not resumed for ${url}`);
   }
+  assert.ok(requestAgents.length > 0);
+  assert.ok(requestAgents.every((agent) => agent === createdAgents[0]), "expected every https.request call to use the configured agent");
 });
 
 test("original cleanup verifies formats, bounds S3 concurrency, handles disappeared keys, and drains workers on Redis failure", async () => {
