@@ -81,12 +81,11 @@ export const geckoChainsMap: { [chain: string]: number } = {
 };
 
 export const TOKEN_LIST_CACHE_KEY = "token-list-v7";
-export const GECKO_LOGO_LIST_CACHE_KEY = "token-gecko-logos-v3";
 const TOKEN_LIST_FETCH_TIMEOUT_MS = 8000;
 const TOKEN_LIST_REDIS_TIMEOUT_MS = 5000;
 const TOKEN_LIST_RETRY_BACKOFF_MS = 60_000;
 const TOKEN_LIST_MIN_MEMORY_TTL_MS = 60_000;
-const TOKEN_LIST_JITTER_MS = 30_000;
+const TOKEN_LIST_JITTER_MS = 60_000;
 
 type CachedTokenList = {
   value: TokenList;

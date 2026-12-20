@@ -138,6 +138,14 @@ export const deleteCache = async (Key: string) => {
   }
 };
 
+export const closeCache = async () => {
+  try {
+    await redis.quit();
+  } catch {
+    redis.disconnect();
+  }
+};
+
 export const purgeCloudflareCache = async (urls: string[]) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);

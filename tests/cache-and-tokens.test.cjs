@@ -195,6 +195,28 @@ test("image-resize clamps dimensions, canonicalizes cache keys, and indexes asse
   assert.equal(kPngCover, "icons/protocols/aave-w-48-fit-cover-format-png");
   assert.equal(kPngCoverPurge, kPngCover);
 
+  // Route-aware parity: equities, equity flags, and RWA assets keep raw case + canonical query on both serve and /purge.
+  for (const [reqPath, purgeUrl, expectedKey] of [
+    [
+      "/icons/equities/US/TSLA?h=48&w=48&utm=spam",
+      "https://icons.llamao.fi/icons/equities/US/TSLA?w=48&h=48",
+      "icons/equities/US/TSLA?w=48&h=48",
+    ],
+    [
+      "/icons/equities/US/flag?w=48&h=48",
+      "https://icons.llamao.fi/icons/equities/US/flag?h=48&w=48",
+      "icons/equities/US/flag?w=48&h=48",
+    ],
+    [
+      "/icons/rwa-assets/tesla-inc?w=48&h=48&fit=contain",
+      "https://icons.llamao.fi/icons/rwa-assets/tesla-inc?w=48&h=48",
+      "icons/rwa-assets/tesla-inc?w=48&h=48",
+    ],
+  ]) {
+    assert.equal(imageResize.getCacheKey(makeMockReq(reqPath)), expectedKey);
+    assert.equal(imageResize.getCacheKeyFromUrl(purgeUrl), expectedKey);
+  }
+
   // Asset directory is scanned once across repeated lookups; unknown roots return null without throwing.
   assert.equal(imageResize.findAssetPath("AAVE", "assets/protocols"), path.join("assets/protocols", "aave.png"));
   assert.equal(imageResize.findAssetPath("uniswap", "assets/protocols"), path.join("assets/protocols", "uniswap.svg"));
@@ -431,6 +453,162 @@ test("gecko and chain token routes hit Redis cache, honor platform/local tags, a
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.toString(), "resized:remote:https://example.com/gecko-only.png");
   }
+});
+
+test("gecko fallback uses short TTL tag G, recovers to P, upgrades G0 when platforms appear, and invalidates deleted local overrides", async () => {
+  const redisStore = new Map();
+  const setCalls = [];
+  let platformAvailable = false;
+  let tokenList = {
+    tokens: {
+      1: {
+        "0xflaky": "https://example.com/flaky-platform.png",
+        "0xnew": "https://example.com/new-platform.png",
+        "0xchain": "https://example.com/chain-remote.png",
+      },
+    },
+    gecko: {
+      "flaky-coin": "https://example.com/flaky-gecko.png",
+      "later-platform": "https://example.com/later-gecko.png",
+    },
+    geckoPlatforms: {
+      "flaky-coin": [{ chainId: 1, tokenAddress: "0xflaky" }],
+    },
+  };
+
+  const tokensMod = loadTs("src/routes/icons/tokens.ts", {
+    crypto: require("crypto"),
+    fs: {
+      existsSync: () => false,
+      readdirSync: () => [],
+      readFileSync: () => Buffer.alloc(0),
+    },
+    "../../utils/image-resize": {
+      extractParams: () => ({ width: 48, height: 48, fit: "contain", format: "webp" }),
+      getCacheKey: (req) => req.originalUrl.replace(/^\//, ""),
+      findAssetPath: () => null,
+      getImage: async () => null,
+      fetchRemoteImageBuffer: async (url) => {
+        if (url === "https://example.com/flaky-platform.png" && !platformAvailable) return null;
+        return { buffer: Buffer.from(`remote:${url}`), format: "png" };
+      },
+      resizeImage: async () => {
+        throw new Error("unexpected local resize");
+      },
+      resizeImageBuffer: async (_params, buf) => ({
+        contentType: "image/webp",
+        payload: Buffer.from(`resized:${buf.toString()}`),
+      }),
+    },
+    "../../utils/cache-client": {
+      getCache: async (key) => redisStore.get(key) ?? null,
+      setCache: async (payload, ttl) => {
+        setCalls.push({ Key: payload.Key, Tag: payload.Tag, ttl });
+        redisStore.set(payload.Key, payload);
+        return true;
+      },
+      getFileFromS3OrCacheBuffer: async () => null,
+      saveFileToS3AndCache: async () => true,
+    },
+    "../../utils/cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "../token-list": {
+      getTokenList: async () => tokenList,
+    },
+  });
+
+  // 1. Platform lookup fails -> raw gecko fallback cached under tag "G" with 600s TTL.
+  const r1 = makeMockRes();
+  await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r1);
+  assert.equal(r1.statusCode, 200);
+  assert.equal(r1.body.toString(), "resized:remote:https://example.com/flaky-gecko.png");
+  assert.equal(setCalls[0].Tag, "G");
+  assert.equal(setCalls[0].ttl, 600);
+
+  // While cached, subsequent request hits the short-lived fallback rather than thrashing upstream.
+  platformAvailable = true;
+  const r2 = makeMockRes();
+  await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r2);
+  assert.equal(r2.body.toString(), "resized:remote:https://example.com/flaky-gecko.png");
+
+  // Once the 600s fallback TTL expires, platform lookup recovers and caches under tag "P" with default TTL.
+  redisStore.delete("icons/tokens/gecko/flaky-coin");
+  const r3 = makeMockRes();
+  await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/flaky-coin", { geckoId: "flaky-coin" }), r3);
+  assert.equal(r3.body.toString(), "resized:remote:https://example.com/flaky-platform.png");
+  assert.equal(setCalls.at(-1).Tag, "P");
+  assert.equal(setCalls.at(-1).ttl, undefined);
+
+  // 2. Coin with no platform mapping caches under "G0" (default TTL), then upgrades immediately once catalog adds a platform.
+  const r4 = makeMockRes();
+  await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/later-platform", { geckoId: "later-platform" }), r4);
+  assert.equal(r4.body.toString(), "resized:remote:https://example.com/later-gecko.png");
+  assert.equal(setCalls.at(-1).Tag, "G0");
+  assert.equal(setCalls.at(-1).ttl, undefined);
+
+  tokenList = {
+    ...tokenList,
+    geckoPlatforms: {
+      ...tokenList.geckoPlatforms,
+      "later-platform": [{ chainId: 1, tokenAddress: "0xnew" }],
+    },
+  };
+  const r5 = makeMockRes();
+  await tokensMod.geckoTokensHandler(makeMockReq("/icons/tokens/gecko/later-platform", { geckoId: "later-platform" }), r5);
+  assert.equal(r5.body.toString(), "resized:remote:https://example.com/new-platform.png");
+  assert.equal(setCalls.at(-1).Tag, "P");
+
+  // 3. Deleted local chain override (cached as L:...) is invalidated immediately when no local file exists.
+  redisStore.set("icons/tokens/1/0xchain", {
+    Key: "icons/tokens/1/0xchain",
+    Body: Buffer.from("deleted-local-icon"),
+    ContentType: "image/webp",
+    Tag: "L:deadbeef",
+  });
+  const r6 = makeMockRes();
+  await tokensMod.default(makeMockReq("/icons/tokens/1/0xchain", { chainId: "1", tokenAddress: "0xchain" }), r6);
+  assert.equal(r6.body.toString(), "resized:remote:https://example.com/chain-remote.png");
+  assert.equal(redisStore.get("icons/tokens/1/0xchain").Tag, undefined);
+});
+
+test("trusted local protocol assets over 25M pixels resize cleanly while oversized remote buffers are rejected", async () => {
+  const realSharp = require("sharp");
+  const imageResize = loadTs("src/utils/image-resize.ts", {
+    dotenv: { config() {} },
+    fs,
+    path,
+    sharp: realSharp,
+    "./cache-client": {
+      getCache: async () => null,
+      setCache: async () => true,
+      sluggify: (s) => s,
+    },
+    "./cache-control-helper": {
+      MAX_AGE_1_YEAR: "public, max-age=31536000",
+      MAX_AGE_10_MINUTES: "public, max-age=600",
+      MAX_AGE_4_HOURS: "public, max-age=14400",
+    },
+    "./async-timeout": { fetchBufferWithTimeout: async () => null },
+  });
+
+  // Existing >25M-pixel repo icons must still load and resize cleanly.
+  for (const name of ["vaporwave", "candle", "fortune-dao"]) {
+    const img = await imageResize.getImage(name, "assets/protocols");
+    assert.ok(img, `expected assets/protocols/${name} to load`);
+    const resized = await imageResize.resizeImage(
+      { width: 48, height: 48, fit: "contain", format: "webp" },
+      img,
+    );
+    assert.equal(resized.contentType, "image/webp");
+    assert.ok(resized.payload.length > 0);
+  }
+
+  // Opposite edge: untrusted external buffers exceeding 25M pixels are rejected.
+  const oversizedBuf = fs.readFileSync(path.join(__dirname, "..", "assets/protocols/vaporwave.png"));
+  assert.equal(await imageResize.isImage(oversizedBuf), false);
 });
 
 test("fetchBufferWithTimeout enforces maxBytes for both content-length and streamed bodies", async () => {

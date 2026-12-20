@@ -18,7 +18,8 @@ sharp.concurrency(2);
 const blacklistedDomains = ["shibawallet.pro"];
 const IMAGE_FETCH_TIMEOUT_MS = 8000;
 const MAX_RESIZE_DIMENSION = 1024;
-const SHARP_INPUT_OPTIONS = { limitInputPixels: 25_000_000 } as const;
+// Restrict decompression bombs on untrusted external buffers; trusted local repo assets keep sharp's default limit.
+const SHARP_REMOTE_INPUT_OPTIONS = { limitInputPixels: 25_000_000 } as const;
 
 const VALID_FITS = new Set<keyof FitEnum>(["contain", "cover", "fill", "inside", "outside"]);
 const VALID_FORMATS = new Set<"webp" | "png">(["webp", "png"]);
@@ -73,7 +74,7 @@ export const resizeImageBuffer = async (params: ResizeParams, buffer: Buffer) =>
   // determine if the image is a gif
   const isGIF = buffer.toString("ascii", 0, 3) === "GIF";
   const sharpTransforms = isGIF
-    ? sharp(buffer, { ...SHARP_INPUT_OPTIONS, animated: true })
+    ? sharp(buffer, { ...SHARP_REMOTE_INPUT_OPTIONS, animated: true })
         .resize({
           width,
           height,
@@ -81,14 +82,14 @@ export const resizeImageBuffer = async (params: ResizeParams, buffer: Buffer) =>
         })
         .gif({ dither: 0 })
     : format === "png"
-    ? sharp(buffer, SHARP_INPUT_OPTIONS)
+    ? sharp(buffer, SHARP_REMOTE_INPUT_OPTIONS)
         .resize({
           width,
           height,
           fit,
         })
         .png({ quality: 100 })
-    : sharp(buffer, SHARP_INPUT_OPTIONS)
+    : sharp(buffer, SHARP_REMOTE_INPUT_OPTIONS)
         .resize({
           width,
           height,
@@ -108,7 +109,7 @@ export const resizeImage = async (params: ResizeParams, image: sharp.Sharp) => {
   // determine if the image is a gif
   const isGIF = (await image.metadata()).format === "gif";
   const sharpTransforms = isGIF
-    ? sharp(await image.toBuffer(), { ...SHARP_INPUT_OPTIONS, animated: true })
+    ? sharp(await image.toBuffer(), { animated: true })
         .resize({
           width,
           height,
@@ -138,12 +139,20 @@ export const resizeImage = async (params: ResizeParams, image: sharp.Sharp) => {
   };
 };
 
+// Equities tickers and RWA asset slugs use case-sensitive raw URL keys; share this rule with /purge.
+const isRawCacheKeyPath = (pathname: string) =>
+  pathname.startsWith("icons/equities/") || pathname.startsWith("icons/rwa-assets/");
+
+const buildCacheKey = (rawPathname: string, searchParams: URLSearchParams, ignoreQueryParams = false) => {
+  const pathname = rawPathname.replace(/^\//, "").replace(/\/$/, "");
+  const fullPath = ignoreQueryParams ? pathname : pathname + formatCanonicalQuery(searchParams);
+  return isRawCacheKeyPath(pathname) ? fullPath : sluggify(fullPath);
+};
+
 export const getCacheKey = (req: Request, ignoreQueryParams = false) => {
   try {
     const url = parseRequestUrl(req);
-    const pathname = url.pathname.replace(/^\//, "").replace(/\/$/, "");
-    const fullPath = ignoreQueryParams ? pathname : pathname + formatCanonicalQuery(url.searchParams);
-    return sluggify(fullPath);
+    return buildCacheKey(url.pathname, url.searchParams, ignoreQueryParams);
   } catch (err) {
     console.error(`[error] [getCacheKey] ${req.originalUrl}`, err);
     return null;
@@ -153,9 +162,7 @@ export const getCacheKey = (req: Request, ignoreQueryParams = false) => {
 export const getCacheKeyFromUrl = (url: string, ignoreQueryParams = false) => {
   try {
     const parsedUrl = new URL(url);
-    const pathname = parsedUrl.pathname.replace(/^\//, "").replace(/\/$/, "");
-    const fullPath = ignoreQueryParams ? pathname : pathname + formatCanonicalQuery(parsedUrl.searchParams);
-    return sluggify(fullPath);
+    return buildCacheKey(parsedUrl.pathname, parsedUrl.searchParams, ignoreQueryParams);
   } catch (err) {
     console.error(`[error] [getCacheKeyFromUrl] ${url}`, err);
     return null;
@@ -177,16 +184,6 @@ export const ASSETS_ROOT_MAP: { [key: string]: `assets/${string}` | undefined } 
   "pre-ipo": "assets/pre-ipo",
   "rwa": "assets/rwa",
   "stocks": "assets/stocks",
-};
-
-const getRawUrlCacheKey = (req: Request) => {
-  try {
-    const url = parseRequestUrl(req);
-    const pathname = url.pathname.replace(/^\//, "").replace(/\/$/, "");
-    return pathname + formatCanonicalQuery(url.searchParams);
-  } catch {
-    return null;
-  }
 };
 
 const isSafePathSegment = (value: string) => value.length > 0 && value !== "." && value !== ".." && !/[\\/]/.test(value);
@@ -330,7 +327,7 @@ export const handleEquityImageResize = async (req: Request, res: Response) => {
     }
 
     return await handleAssetImageResize(req, res, {
-      cacheKey: getRawUrlCacheKey(req),
+      cacheKey: getCacheKey(req),
       assetsRoot: EQUITY_ASSETS_ROOT,
       name: getEquityLogoName(country, ticker),
     });
@@ -357,7 +354,7 @@ export const handleEquityCountryFlagResize = async (req: Request, res: Response)
     }
 
     return await handleAssetImageResize(req, res, {
-      cacheKey: getRawUrlCacheKey(req),
+      cacheKey: getCacheKey(req),
       assetsRoot: EQUITY_FLAGS_ROOT,
       name: country,
     });
@@ -384,7 +381,7 @@ export const handleRwaAssetImageResize = async (req: Request, res: Response) => 
     }
 
     return await handleAssetImageResize(req, res, {
-      cacheKey: getRawUrlCacheKey(req),
+      cacheKey: getCacheKey(req),
       ...aliasedAsset(RWA_ASSET_LOGOS[slug]),
     });
   } catch (err) {
@@ -506,10 +503,6 @@ export function findAssetPath(src: string, assetsRoot: string): string | null {
   return index.byBaseName.get(src.toLowerCase()) ?? index.byFileName.get(src) ?? null;
 }
 
-export function getSrcPath(src: string, assetsRoot: string) {
-  return findAssetPath(src, assetsRoot) ?? path.join(assetsRoot, src);
-}
-
 export const fetchRemoteImageBuffer = async (src: string): Promise<{ buffer: Buffer; format: string } | null> => {
   try {
     if (!src.startsWith("http")) {
@@ -524,7 +517,7 @@ export const fetchRemoteImageBuffer = async (src: string): Promise<{ buffer: Buf
       console.error(`[error] [getImage] invalid response ${status} ${contentType ?? "unknown"} ${responseUrl}`);
       return null;
     }
-    const metadata = await sharp(buffer, SHARP_INPUT_OPTIONS).metadata();
+    const metadata = await sharp(buffer, SHARP_REMOTE_INPUT_OPTIONS).metadata();
     if (!metadata.format) {
       return null;
     }
@@ -542,12 +535,12 @@ export const getImage = async (src: string, assetsRoot?: string) => {
       if (!srcPath) {
         return null;
       }
-      const image = sharp(srcPath, SHARP_INPUT_OPTIONS);
+      const image = sharp(srcPath);
       await image.metadata();
       return image;
     } else if (src.startsWith("http")) {
       const remote = await fetchRemoteImageBuffer(src);
-      return remote ? sharp(remote.buffer, SHARP_INPUT_OPTIONS) : null;
+      return remote ? sharp(remote.buffer, SHARP_REMOTE_INPUT_OPTIONS) : null;
     } else {
       return null;
     }
@@ -559,7 +552,7 @@ export const getImage = async (src: string, assetsRoot?: string) => {
 
 export const isImage = async (buffer: Buffer) => {
   try {
-    await sharp(buffer, SHARP_INPUT_OPTIONS).metadata();
+    await sharp(buffer, SHARP_REMOTE_INPUT_OPTIONS).metadata();
     return true;
   } catch (err) {
     return false;

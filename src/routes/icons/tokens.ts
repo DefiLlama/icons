@@ -18,6 +18,9 @@ const TOKEN_ASSETS_ROOT = "assets/tokens";
 const GECKO_TOKEN_ASSETS_SUBDIR = "gecko";
 const GECKO_TOKEN_S3_PREFIX = "token/gecko";
 const GECKO_PLATFORM_CACHE_TAG = "P";
+const GECKO_FALLBACK_CACHE_TAG = "G";
+const GECKO_NO_PLATFORM_CACHE_TAG = "G0";
+const GECKO_FALLBACK_CACHE_TTL_SECONDS = 10 * 60;
 const geckoIdPattern = /^[a-z0-9._-]+$/;
 
 const chainIconUrls: { [chainId: number]: string } = {
@@ -357,6 +360,69 @@ const sendImage = (res: Response, contentType: string, payload: Buffer) =>
     })
     .send(payload);
 
+const isCacheEntryFresh = (
+  cachedTag: string | undefined,
+  localAsset: LocalTokenAsset | null,
+  isGeckoRoute: boolean,
+  hasPlatformTokens: boolean,
+): boolean => {
+  if (localAsset) {
+    return cachedTag === localAsset.tag;
+  }
+  // Invalidate cached local-override entries if the local asset was removed in a later deploy.
+  if (cachedTag?.startsWith("L:")) {
+    return false;
+  }
+  if (!isGeckoRoute) {
+    return true;
+  }
+  if (cachedTag === GECKO_PLATFORM_CACHE_TAG || cachedTag === GECKO_FALLBACK_CACHE_TAG) {
+    return true;
+  }
+  return !hasPlatformTokens && cachedTag === GECKO_NO_PLATFORM_CACHE_TAG;
+};
+
+const renderLocalTokenAsset = async (
+  asset: LocalTokenAsset,
+  resizeParams: Parameters<typeof resizeImage>[0],
+  cacheKey: string,
+): Promise<RenderedTokenResult | null> => {
+  const localImage = await getImage(asset.tokenId, asset.assetsRoot);
+  if (!localImage) {
+    return null;
+  }
+  const { contentType, payload } = await resizeImage(resizeParams, localImage);
+  await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: asset.tag });
+  return { status: 200, contentType, payload };
+};
+
+const getGeckoFallbackCacheMeta = (hasPlatformTokens: boolean) => ({
+  tag: hasPlatformTokens ? GECKO_FALLBACK_CACHE_TAG : GECKO_NO_PLATFORM_CACHE_TAG,
+  ttl: hasPlatformTokens ? GECKO_FALLBACK_CACHE_TTL_SECONDS : undefined,
+});
+
+const resolveGeckoPreferredRender = async (
+  geckoId: string,
+  resizeParams: Parameters<typeof resizeImage>[0],
+  cacheKey: string,
+  activeTokenList: TokenList,
+): Promise<RenderedTokenResult | null> => {
+  const localPlatform = findLocalGeckoPlatformAsset(geckoId, activeTokenList);
+  if (localPlatform) {
+    const rendered = await renderLocalTokenAsset(localPlatform, resizeParams, cacheKey);
+    if (rendered) return rendered;
+  }
+
+  const platformTokenIcon = await resolveGeckoPlatformTokenIcon(geckoId, activeTokenList);
+  if (platformTokenIcon) {
+    const { contentType, payload } = await resizeResolvedTokenIcon(resizeParams, platformTokenIcon);
+    await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: GECKO_PLATFORM_CACHE_TAG });
+    return { status: 200, contentType, payload };
+  }
+
+  return null;
+};
+
 const serveGeckoTokenIcon = async (req: Request, res: Response, rawGeckoId: string) => {
   const geckoId = normalizeGeckoId(rawGeckoId);
   if (!geckoIdPattern.test(geckoId)) {
@@ -369,50 +435,36 @@ const serveGeckoTokenIcon = async (req: Request, res: Response, rawGeckoId: stri
   }
 
   const localGecko = findLocalGeckoTokenAsset(geckoId);
-  const tokenList = localGecko ? null : await tryGetTokenList();
-  const localPlatform = localGecko ? null : findLocalGeckoPlatformAsset(geckoId, tokenList);
-  const expectedTag = localGecko?.tag ?? localPlatform?.tag ?? GECKO_PLATFORM_CACHE_TAG;
+  const [cached, tokenList] = localGecko
+    ? [await getCache(cacheKey), null]
+    : await Promise.all([getCache(cacheKey), tryGetTokenList()]);
+  const localAsset = localGecko ?? findLocalGeckoPlatformAsset(geckoId, tokenList);
+  const hasPlatformTokens = (tokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0;
 
-  const cached = await getCache(cacheKey);
-  if (cached && cached.Tag === expectedTag) {
+  if (cached && isCacheEntryFresh(cached.Tag, localAsset, true, hasPlatformTokens)) {
     return sendImage(res, cached.ContentType, cached.Body);
   }
 
   const resizeParams = extractParams(req);
   const rendered = await coalesceTokenRender(cacheKey, async (): Promise<RenderedTokenResult> => {
-    if (localGecko) {
-      const localImage = await getImage(localGecko.tokenId, localGecko.assetsRoot);
-      if (localImage) {
-        const { contentType, payload } = await resizeImage(resizeParams, localImage);
-        await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-        return { status: 200, contentType, payload };
-      }
-    }
-
-    if (localPlatform) {
-      const localImage = await getImage(localPlatform.tokenId, localPlatform.assetsRoot);
-      if (localImage) {
-        const { contentType, payload } = await resizeImage(resizeParams, localImage);
-        await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-        return { status: 200, contentType, payload };
-      }
+    if (localAsset) {
+      const renderedLocal = await renderLocalTokenAsset(localAsset, resizeParams, cacheKey);
+      if (renderedLocal) return renderedLocal;
     }
 
     const activeTokenList = tokenList ?? (await getTokenList());
-    const platformTokenIcon = await resolveGeckoPlatformTokenIcon(geckoId, activeTokenList);
-    if (platformTokenIcon) {
-      const { contentType, payload } = await resizeResolvedTokenIcon(resizeParams, platformTokenIcon);
-      await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-      return { status: 200, contentType, payload };
-    }
+    const platformRendered = await resolveGeckoPreferredRender(geckoId, resizeParams, cacheKey, activeTokenList);
+    if (platformRendered) return platformRendered;
 
     const rawGeckoBuffer = await resolveRawGeckoIcon(geckoId, activeTokenList);
     if (!rawGeckoBuffer) {
       return { status: 404, cacheControl: MAX_AGE_10_MINUTES };
     }
 
+    const activeHasPlatforms = (activeTokenList.geckoPlatforms?.[geckoId]?.length ?? 0) > 0;
+    const { tag, ttl } = getGeckoFallbackCacheMeta(activeHasPlatforms);
     const { contentType, payload } = await resizeImageBuffer(resizeParams, rawGeckoBuffer);
-    await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
+    await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: tag }, ttl);
     return { status: 200, contentType, payload };
   });
 
@@ -453,52 +505,31 @@ export default async (req: Request, res: Response) => {
     const rawGeckoId = chainId === "0" ? normalizeGeckoId(tokenAddress) : null;
     const geckoId = rawGeckoId && geckoIdPattern.test(rawGeckoId) ? rawGeckoId : null;
     const localGecko = !localChain && geckoId ? findLocalGeckoTokenAsset(geckoId) : null;
-    const tokenList = !localChain && !localGecko && geckoId ? await tryGetTokenList() : null;
-    const localPlatform = !localChain && !localGecko && geckoId ? findLocalGeckoPlatformAsset(geckoId, tokenList) : null;
-    const expectedTag = localChain?.tag ?? localGecko?.tag ?? localPlatform?.tag ?? (geckoId ? GECKO_PLATFORM_CACHE_TAG : undefined);
 
-    const cached = await getCache(cacheKey);
-    if (cached && (!expectedTag || cached.Tag === expectedTag)) {
+    const needsTokenList = !localChain && !localGecko && Boolean(geckoId);
+    const [cached, tokenList] = needsTokenList
+      ? await Promise.all([getCache(cacheKey), tryGetTokenList()])
+      : [await getCache(cacheKey), null];
+
+    const localAsset = localChain ?? localGecko ?? (geckoId ? findLocalGeckoPlatformAsset(geckoId, tokenList) : null);
+    const hasPlatformTokens = geckoId ? (tokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0 : false;
+
+    if (cached && isCacheEntryFresh(cached.Tag, localAsset, Boolean(geckoId), hasPlatformTokens)) {
       return sendImage(res, cached.ContentType, cached.Body);
     }
 
     const resizeParams = extractParams(req);
     const rendered = await coalesceTokenRender(cacheKey, async (): Promise<RenderedTokenResult> => {
-      if (localChain) {
-        const localTokenImage = await getImage(localChain.tokenId, localChain.assetsRoot);
-        if (localTokenImage) {
-          const { contentType, payload } = await resizeImage(resizeParams, localTokenImage);
-          await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-          return { status: 200, contentType, payload };
-        }
+      if (localAsset) {
+        const renderedLocal = await renderLocalTokenAsset(localAsset, resizeParams, cacheKey);
+        if (renderedLocal) return renderedLocal;
       }
 
-      if (localGecko) {
-        const localGeckoImage = await getImage(localGecko.tokenId, localGecko.assetsRoot);
-        if (localGeckoImage) {
-          const { contentType, payload } = await resizeImage(resizeParams, localGeckoImage);
-          await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-          return { status: 200, contentType, payload };
-        }
-      }
-
-      if (localPlatform) {
-        const localPlatformImage = await getImage(localPlatform.tokenId, localPlatform.assetsRoot);
-        if (localPlatformImage) {
-          const { contentType, payload } = await resizeImage(resizeParams, localPlatformImage);
-          await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-          return { status: 200, contentType, payload };
-        }
-      }
-
+      let activeTokenList = tokenList;
       if (geckoId) {
-        const activeTokenList = tokenList ?? (await getTokenList());
-        const platformTokenIcon = await resolveGeckoPlatformTokenIcon(geckoId, activeTokenList);
-        if (platformTokenIcon) {
-          const { contentType, payload } = await resizeResolvedTokenIcon(resizeParams, platformTokenIcon);
-          await setCache({ Key: cacheKey, Body: payload, ContentType: contentType, Tag: expectedTag });
-          return { status: 200, contentType, payload };
-        }
+        activeTokenList = activeTokenList ?? (await getTokenList());
+        const platformRendered = await resolveGeckoPreferredRender(geckoId, resizeParams, cacheKey, activeTokenList);
+        if (platformRendered) return platformRendered;
       }
 
       let _contentType: string;
@@ -519,7 +550,7 @@ export default async (req: Request, res: Response) => {
           _contentType = contentType;
           _payload = payload;
         } else {
-          const activeTokenList = tokenList ?? (await getTokenList());
+          activeTokenList = activeTokenList ?? (await getTokenList());
 
           if (chainId === "0" && activeTokenList.gecko?.[normalizedTokenAddress]) {
             const rawGeckoBuffer = await resolveRawGeckoIcon(normalizedTokenAddress, activeTokenList);
@@ -550,7 +581,9 @@ export default async (req: Request, res: Response) => {
         }
       }
 
-      await setCache({ Key: cacheKey, Body: _payload, ContentType: _contentType, Tag: expectedTag });
+      const activeHasPlatforms = geckoId ? (activeTokenList?.geckoPlatforms?.[geckoId]?.length ?? 0) > 0 : false;
+      const cacheMeta = geckoId ? getGeckoFallbackCacheMeta(activeHasPlatforms) : { tag: undefined, ttl: undefined };
+      await setCache({ Key: cacheKey, Body: _payload, ContentType: _contentType, Tag: cacheMeta.tag }, cacheMeta.ttl);
       return { status: 200, contentType: _contentType, payload: _payload };
     });
 
