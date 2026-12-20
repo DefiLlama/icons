@@ -1,6 +1,5 @@
 import fs from "fs";
 import express, { Request, Response, NextFunction } from "express";
-import * as Sentry from "@sentry/node";
 import { config } from "dotenv";
 config();
 
@@ -20,10 +19,6 @@ import { closeCache } from "./utils/cache-client";
 
 const app = express();
 app.disable("x-powered-by");
-
-Sentry.init({ dsn: process.env.SENTRY_DSN });
-
-app.use(Sentry.Handlers.requestHandler());
 
 const notFoundIconBuffer = fs.readFileSync("./assets/notfound.png");
 
@@ -94,8 +89,6 @@ app.all("*", (_: Request, res: Response) => {
     .send("NOT FOUND");
 });
 
-app.use(Sentry.Handlers.errorHandler());
-
 const PORT = process.env.PORT || 3000;
 
 const server = app.listen(PORT, () => {
@@ -110,7 +103,7 @@ const shutdown = (signal: string) => {
   const forceExit = setTimeout(() => process.exit(1), 5000);
   forceExit.unref();
   server.close(async () => {
-    await Promise.allSettled([closeCache(), Sentry.close(2000)]);
+    await closeCache();
     process.exit(0);
   });
 };
