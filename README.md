@@ -21,26 +21,19 @@ The server listens on `PORT` (default `3000`). Set it to `5001` if you use
 the port exposed by the [Dockerfile](Dockerfile). Rebuild after TypeScript
 changes because `pnpm start` runs the compiled app.
 
-## Request an icon
+## Icon URLs
 
-| Source | Example path |
-| --- | --- |
-| Exchange slug | `/icons/exchanges/binance?w=48&h=48` |
-| Crypto card ID | `/icons/crypto-cards/coinbase-one?w=48&h=48` |
-| RWA platform slug | `/icons/rwa/trade-xyz?w=48&h=48` |
-| RWA reference asset | `/icons/rwa-assets/tesla-inc?w=48&h=48` |
-| CoinGecko ID | `/icons/tokens/gecko/bitcoin?w=48&h=48` |
-| Chain ID and token address | `/icons/tokens/1/0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48?w=48&h=48` |
+Most icons follow `/icons/<category>/<name>` under [assets](assets).
+Token routes accept either `/icons/tokens/gecko/<id>` or
+`/icons/tokens/<chainId>/<address>`.
 
 The service caps each requested dimension (`w`, `h`) at 1024 pixels.
 `fit` defaults to `contain` and also accepts `cover`, `fill`, `inside` and
 `outside`. Output defaults to WebP. Use `format=png` for PNG. Animated GIFs
 stay GIFs.
 
-### Adding artwork
+### RWA aliases
 
-- Use the canonical exchange slug in [assets/exchanges](assets/exchanges)
-  and the card ID in [assets/crypto-cards](assets/crypto-cards).
 - If an RWA platform uses artwork filed under another name, add its slug to
   `RWA_PLATFORM_LOGOS` in [image-resize.ts](src/utils/image-resize.ts).
 - For the underlying asset of an RWA perpetual, map its reference name in
