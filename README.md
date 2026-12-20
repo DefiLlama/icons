@@ -24,8 +24,9 @@ changes because `pnpm start` runs the compiled app.
 ## Icon URLs
 
 Most icons follow `/icons/<category>/<name>` under [assets](assets).
-Token routes accept either `/icons/tokens/gecko/<id>` or
-`/icons/tokens/<chainId>/<address>`.
+Dedicated routes also serve `/icons/equities/<country>/<ticker>`,
+`/icons/equities/<country>/flag`, `/icons/rwa-assets/<slug>`,
+`/icons/tokens/gecko/<id>` and `/icons/tokens/<chainId>/<address>`.
 
 The service caps each requested dimension (`w`, `h`) at 1024 pixels.
 `fit` defaults to `contain` and also accepts `cover`, `fill`, `inside` and
@@ -102,10 +103,10 @@ Use the target deployment's `REDIS_URL`, `S3_ENDPOINT`, `S3_BUCKET`,
 ### What gets removed
 
 Each pass scans Redis for `token/<numeric chain ID>/<address>` and
-`token/gecko/<id>`. It downloads one S3 object at a time and compares its
-bytes with the decoded image from Redis. Apply mode atomically checks that
-the Redis value is unchanged before removing it. Rendered icons, token
-lists and S3 objects stay untouched.
+`token/gecko/<id>`. It downloads S3 objects with bounded concurrency and
+compares their bytes with the decoded images from Redis. Apply mode atomically
+checks that the Redis value's SHA-1 digest is unchanged before removing it.
+Rendered icons, token lists and S3 objects stay untouched.
 
 The script exits nonzero if it encounters invalid entries, unavailable S3
 objects, different bytes or concurrent changes during removal. Inspect the

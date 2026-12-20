@@ -828,7 +828,8 @@ test("fetchBufferWithTimeout enforces maxBytes for both content-length and strea
   assert.deepEqual(okResult.buffer, Buffer.from([1, 2, 3, 4, 5]));
 });
 
-test("original cleanup verifies both cache formats and only removes unchanged, byte-identical originals", async () => {
+test("original cleanup verifies both cache formats, deduplicates SCAN keys, and removes unchanged originals by SHA-1", async () => {
+  const crypto = require("crypto");
   const codec = loadTs("src/utils/cache-entry.ts", {});
   const body = Buffer.from([0xff, 0, 0x80, 0x33]);
   const binary = codec.encodeCacheEntry(body, "image/png");
@@ -836,6 +837,8 @@ test("original cleanup verifies both cache formats and only removes unchanged, b
   const store = new Map([
     ["token/1/0xabc", binary],
     ["token/gecko/bitcoin", legacy],
+    ["token/0/usd coin", binary],
+    ["token/1/has space", binary],
     ["token/10/missing", binary],
     ["token/10/different", binary],
     ["token/10/corrupt", Buffer.from("bad")],
@@ -849,6 +852,7 @@ test("original cleanup verifies both cache formats and only removes unchanged, b
   const reads = [];
   const { cleanupOriginals } = loadTs("src/scripts/cleanup-originals.ts", {
     "dotenv/config": {},
+    crypto,
     ioredis: class {},
     "../utils/cache-entry": codec,
     "../utils/s3-client": {
@@ -866,38 +870,44 @@ test("original cleanup verifies both cache formats and only removes unchanged, b
       assert.equal(match, "MATCH");
       assert.equal(pattern, "token/*");
       const keys = [...store.keys()];
-      return cursor === "0" ? ["42", keys.slice(2)] : ["0", keys.slice(0, 2)];
+      // Repeat token/1/0xabc and token/10/missing across pages to verify SCAN deduplication.
+      return cursor === "0" ? ["42", keys.slice(2)] : ["0", [...keys.slice(0, 2), "token/10/missing", "token/1/0xabc"]];
     },
     async getBuffer(key) {
       return store.get(key);
     },
-    async eval(script, numKeys, key, expected) {
+    async eval(script, numKeys, key, expectedSha1) {
       assert.equal(numKeys, 1);
-      assert.match(script, /redis.call\("GET", KEYS\[1\]\) == ARGV\[1\]/);
-      assert.match(script, /redis.call\("UNLINK", KEYS\[1\]\)/);
-      if (!store.get(key).equals(expected)) return 0;
+      assert.match(script, /redis\.sha1hex\(current\) == ARGV\[1\]/);
+      assert.match(script, /redis\.call\("UNLINK", KEYS\[1\]\)/);
+      assert.match(expectedSha1, /^[0-9a-f]{40}$/);
+      const current = store.get(key);
+      if (!current) return 0;
+      const currentSha1 = crypto.createHash("sha1").update(current).digest("hex");
+      if (currentSha1 !== expectedSha1) return 0;
       return Number(store.delete(key));
     },
   };
 
-  const dry = await cleanupOriginals(redis, false);
-  assert.equal(dry.verified, 3);
+  const dry = await cleanupOriginals(redis, false, 4);
+  assert.equal(dry.verified, 4);
   assert.equal(dry.removed, 0);
-  assert.equal(store.size, 11);
-  assert.deepEqual(reads, [
-    "token/10/missing",
-    "token/10/different",
-    "token/10/changed",
+  assert.equal(store.size, 13);
+  assert.deepEqual([...reads].sort(), [
+    "token/0/usd coin",
     "token/1/0xabc",
+    "token/10/changed",
+    "token/10/different",
+    "token/10/missing",
     "token/gecko/bitcoin",
   ]);
 
   store.set("token/10/changed", binary);
-  const applied = await cleanupOriginals(redis, true);
+  const applied = await cleanupOriginals(redis, true, 4);
   assert.deepEqual({ ...applied }, {
-    checked: 8,
-    verified: 3,
-    removed: 2,
+    checked: 9,
+    verified: 4,
+    removed: 3,
     unavailable: 1,
     mismatch: 1,
     invalid: 3,
@@ -905,6 +915,8 @@ test("original cleanup verifies both cache formats and only removes unchanged, b
   });
   assert.equal(store.has("token/1/0xabc"), false);
   assert.equal(store.has("token/gecko/bitcoin"), false);
+  assert.equal(store.has("token/0/usd coin"), false);
+  assert.equal(store.has("token/1/has space"), true);
   assert.equal(store.get("token/10/changed"), legacy);
-  assert.equal(store.size, 9);
+  assert.equal(store.size, 10);
 });

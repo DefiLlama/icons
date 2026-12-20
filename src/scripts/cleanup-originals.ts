@@ -1,66 +1,100 @@
 import "dotenv/config";
+import { createHash } from "crypto";
 import Redis from "ioredis";
 import { decodeCacheEntry } from "../utils/cache-entry";
 import { getFileFromS3 } from "../utils/s3-client";
 
-// An image can be replaced while the S3 download is in flight.
+const DEFAULT_CONCURRENCY = 8;
+const PROGRESS_INTERVAL = 250;
+
+// An image can be replaced while the S3 download is in flight; compare SHA-1 in Redis Lua
+// so the script sends 40 bytes instead of re-transmitting full image buffers.
 const removeIfUnchanged = `
-  if redis.call("GET", KEYS[1]) == ARGV[1] then
+  local current = redis.call("GET", KEYS[1])
+  if current and redis.sha1hex(current) == ARGV[1] then
     return redis.call("UNLINK", KEYS[1])
   end
   return 0
 `;
 
-export async function cleanupOriginals(redis: Redis, apply: boolean) {
+const isOriginalTokenKey = (key: string) =>
+  /^token\/(?:gecko|[1-9]\d*)\/[^/?#\s]+$/.test(key) || /^token\/0\/[^/?#\r\n]+$/.test(key);
+
+export async function cleanupOriginals(redis: Redis, apply: boolean, concurrency = DEFAULT_CONCURRENCY) {
   const counts = { checked: 0, verified: 0, removed: 0, unavailable: 0, mismatch: 0, invalid: 0, changed: 0 };
+  const seen = new Set<string>();
+  const workerLimit = Math.max(1, Math.floor(concurrency));
   let cursor = "0";
+
+  const processKey = async (key: string) => {
+    const value = await redis.getBuffer(key);
+    if (!value) return;
+    counts.checked++;
+    if (counts.checked % PROGRESS_INTERVAL === 0) {
+      console.log("Progress", counts);
+    }
+
+    let entry;
+    try {
+      entry = decodeCacheEntry(value);
+    } catch {
+      counts.invalid++;
+      console.warn("Invalid Redis entry", key);
+      return;
+    }
+    if (
+      entry.Tag ||
+      !entry.Body.length ||
+      typeof entry.ContentType !== "string" ||
+      !entry.ContentType.startsWith("image/")
+    ) {
+      counts.invalid++;
+      console.warn("Unexpected Redis entry", key);
+      return;
+    }
+
+    const original = await getFileFromS3(key);
+    if (!original) {
+      counts.unavailable++;
+      console.warn("Missing or unreadable S3 object", key);
+      return;
+    }
+    if (!original.Body.equals(entry.Body)) {
+      counts.mismatch++;
+      console.warn("Different S3 content", key);
+      return;
+    }
+
+    counts.verified++;
+    if (!apply) return;
+    const digest = createHash("sha1").update(value).digest("hex");
+    const removed = await redis.eval(removeIfUnchanged, 1, key, digest);
+    if (removed === 1) counts.removed++;
+    else counts.changed++;
+  };
+
   do {
     const [next, keys] = await redis.scan(cursor, "MATCH", "token/*", "COUNT", 200);
     cursor = next;
+
+    const batch: string[] = [];
     for (const key of keys) {
-      if (!/^token\/(?:gecko|\d+)\/[^/?#\s]+$/.test(key)) continue;
-      const value = await redis.getBuffer(key);
-      if (!value) continue;
-      counts.checked++;
-
-      let entry;
-      try {
-        entry = decodeCacheEntry(value);
-      } catch {
-        counts.invalid++;
-        console.warn("Invalid Redis entry", key);
-        continue;
-      }
-      if (
-        entry.Tag ||
-        !entry.Body.length ||
-        typeof entry.ContentType !== "string" ||
-        !entry.ContentType.startsWith("image/")
-      ) {
-        counts.invalid++;
-        console.warn("Unexpected Redis entry", key);
-        continue;
-      }
-
-      const original = await getFileFromS3(key);
-      if (!original) {
-        counts.unavailable++;
-        console.warn("Missing or unreadable S3 object", key);
-        continue;
-      }
-      if (!original.Body.equals(entry.Body)) {
-        counts.mismatch++;
-        console.warn("Different S3 content", key);
-        continue;
-      }
-
-      counts.verified++;
-      if (!apply) continue;
-      const removed = await redis.eval(removeIfUnchanged, 1, key, value);
-      if (removed === 1) counts.removed++;
-      else counts.changed++;
+      if (seen.has(key) || !isOriginalTokenKey(key)) continue;
+      seen.add(key);
+      batch.push(key);
     }
+    if (!batch.length) continue;
+
+    let index = 0;
+    const workers = Array.from({ length: Math.min(workerLimit, batch.length) }, async () => {
+      while (index < batch.length) {
+        const key = batch[index++];
+        await processKey(key);
+      }
+    });
+    await Promise.all(workers);
   } while (cursor !== "0");
+
   return counts;
 }
 
@@ -76,6 +110,9 @@ async function main() {
   const apply = args[0] === "--apply";
   console.log(apply ? "Applying Redis cleanup" : "Dry run", "S3 bucket", process.env.S3_BUCKET);
   const redis = new Redis(process.env.REDIS_URL!, { retryStrategy: () => null, commandTimeout: 10000 });
+  redis.on("error", (error) => {
+    console.error("[error] [redis]", error);
+  });
   try {
     const counts = await cleanupOriginals(redis, apply);
     console.log(counts);
