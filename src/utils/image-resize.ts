@@ -8,7 +8,7 @@ import sharp from "sharp";
 import { getCache, setCache, sluggify } from "./cache-client";
 import { MAX_AGE_1_YEAR, MAX_AGE_10_MINUTES, MAX_AGE_4_HOURS } from "./cache-control-helper";
 import type { Request, Response } from "express";
-import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "./async-timeout";
+import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "./remote-image-fetch";
 
 // Resize outputs are cached in Redis and Cloudflare CDN; disabling libvips's internal cache
 // and capping concurrency prevents glibc malloc arena retention under concurrent traffic.

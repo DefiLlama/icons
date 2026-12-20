@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import { isAuthorizedAdmin } from "../../utils/admin-auth";
 import { doesFileExistInS3, saveFileToS3 } from "../../utils/s3-client";
 import { getTokenList } from "../token-list";
-import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "../../utils/async-timeout";
+import { fetchBufferWithTimeout, parsePublicHttpsUrl } from "../../utils/remote-image-fetch";
 
 const TOKEN_IMAGE_FETCH_TIMEOUT_MS = 8000;
 
