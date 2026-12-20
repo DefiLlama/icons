@@ -1,4 +1,4 @@
-import { getCGTokenCatelog, CoinGeckoCatalog } from "../utils/token-catalog";
+import { getCGTokenCatalog, CoinGeckoCatalog } from "../utils/token-catalog";
 import { setCache, getCacheStrict } from "../utils/cache-client";
 import { ttlForEveryIntervalOf } from "../utils/cache-control-helper";
 import { fetchJsonWithTimeout } from "../utils/async-timeout";
@@ -108,7 +108,7 @@ const getCatalogLogos = (catalog: CoinGeckoCatalog) => {
 };
 
 export const compileTokenList = async (): Promise<TokenList> => {
-  const catalog = await getCGTokenCatelog();
+  const catalog = await getCGTokenCatalog();
   const [uniList, sushiList, ownList] = await Promise.allSettled([
     fetchJsonWithTimeout<any>("https://tokens.uniswap.org/", TOKEN_LIST_FETCH_TIMEOUT_MS),
     fetchJsonWithTimeout<any>("https://token-list.sushi.com/", TOKEN_LIST_FETCH_TIMEOUT_MS),
@@ -292,14 +292,14 @@ const loadTokenList = async (): Promise<TokenList> => {
   return compiled;
 };
 
-export const getTokenList = async (): Promise<TokenList> => {
+export const getTokenList = async ({ awaitRefresh = false } = {}): Promise<TokenList> => {
   const now = Date.now();
   if (memoryTokenList && now < memoryTokenList.expiresAt) {
     return memoryTokenList.value;
   }
 
   if (memoryTokenList) {
-    if (!inFlightTokenList && now >= tokenListRetryAfter) {
+    if (!inFlightTokenList && (awaitRefresh || now >= tokenListRetryAfter)) {
       inFlightTokenList = loadTokenList()
         .catch((error) => {
           console.error("[error] [token-list] background refresh failed", error);
@@ -310,7 +310,7 @@ export const getTokenList = async (): Promise<TokenList> => {
           inFlightTokenList = null;
         });
     }
-    return memoryTokenList.value;
+    return awaitRefresh && inFlightTokenList ? inFlightTokenList : memoryTokenList.value;
   }
 
   if (!inFlightTokenList) {

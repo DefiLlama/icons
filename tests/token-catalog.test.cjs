@@ -96,7 +96,7 @@ test("uses exact IDs for tokens sharing a logo and retains platform icons withou
   assert.equal(result.gecko.second, "https://assets.coingecko.com/shared.png");
 });
 
-test("reads catalog directly from R2 when R2 credentials are configured", async () => {
+test("reads catalog directly from R2 when R2 credentials are configured (bare, SDK_, or LLAMA_SDK_)", async () => {
   const catalog = {
     schemaVersion: 2,
     generatedAt: 2,
@@ -105,38 +105,82 @@ test("reads catalog directly from R2 when R2 credentials are configured", async 
     },
   };
   const encoded = encodeCatalogEnvelope(catalog);
-  const sent = [];
-  const s3Mock = {
-    S3Client: class {
-      constructor(cfg) {
-        this.cfg = cfg;
-      }
-      async send(cmd) {
-        sent.push({ endpoint: this.cfg.endpoint, input: cmd.input });
-        return { Body: { transformToString: async () => encoded } };
-      }
-    },
-    GetObjectCommand: class {
-      constructor(input) {
-        this.input = input;
-      }
+
+  for (const [env, expectedEndpoint, expectedBucket] of [
+    [
+      { R2_ENDPOINT: "bare.r2.cloudflarestorage.com", R2_ACCESS_KEY_ID: "ak", R2_SECRET_ACCESS_KEY: "sk" },
+      "https://bare.r2.cloudflarestorage.com",
+      "defillama-datasets",
+    ],
+    [
+      {
+        SDK_R2_ENDPOINT: "sdk.r2.cloudflarestorage.com",
+        SDK_R2_ACCESS_KEY_ID: "ak",
+        SDK_R2_SECRET_ACCESS_KEY: "sk",
+        R2_ENDPOINT: "bare.r2.cloudflarestorage.com",
+      },
+      "https://sdk.r2.cloudflarestorage.com",
+      "defillama-datasets",
+    ],
+    [
+      {
+        LLAMA_SDK_R2_CONFIG: JSON.stringify({
+          public: {
+            endpoint: "llama.r2.cloudflarestorage.com",
+            accessKeyId: "ak",
+            secretAccessKey: "sk",
+            bucket: "custom-bucket",
+          },
+        }),
+        SDK_R2_ENDPOINT: "sdk.r2.cloudflarestorage.com",
+      },
+      "https://llama.r2.cloudflarestorage.com",
+      "custom-bucket",
+    ],
+  ]) {
+    const sent = [];
+    const s3Mock = {
+      S3Client: class {
+        constructor(cfg) {
+          this.cfg = cfg;
+        }
+        async send(cmd) {
+          sent.push({ endpoint: this.cfg.endpoint, input: cmd.input });
+          return { Body: { transformToString: async () => encoded } };
+        }
+      },
+      GetObjectCommand: class {
+        constructor(input) {
+          this.input = input;
+        }
+      },
+    };
+    const { compileTokenList } = setup(catalog, env, s3Mock);
+    const result = await compileTokenList();
+    assert.equal(result.gecko.eth, "https://assets.coingecko.com/eth.png");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].endpoint, expectedEndpoint);
+    assert.equal(sent[0].input.Bucket, expectedBucket);
+    assert.equal(sent[0].input.Key, "zlib-1.0/tokenlist/coingecko-catalog-v2.json");
+  }
+});
+
+test("does not mix partial R2_CONFIG.public with standalone R2 env vars", async () => {
+  const catalog = {
+    schemaVersion: 2,
+    generatedAt: 3,
+    coins: {
+      eth: { name: "Ethereum", symbol: "ETH", logoURI: "https://assets.coingecko.com/eth.png", platforms: {} },
     },
   };
-  const { compileTokenList } = setup(
-    catalog,
-    {
-      R2_ENDPOINT: "example.r2.cloudflarestorage.com",
-      R2_ACCESS_KEY_ID: "ak",
-      R2_SECRET_ACCESS_KEY: "sk",
-    },
-    s3Mock,
-  );
+  // setup() throws if S3Client.send() is invoked; partial R2_CONFIG.public must fall back to public HTTPS fetch.
+  const { compileTokenList } = setup(catalog, {
+    R2_CONFIG: JSON.stringify({ public: { endpoint: "partial.r2.cloudflarestorage.com" } }),
+    R2_ACCESS_KEY_ID: "standalone-ak",
+    R2_SECRET_ACCESS_KEY: "standalone-sk",
+  });
   const result = await compileTokenList();
   assert.equal(result.gecko.eth, "https://assets.coingecko.com/eth.png");
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].endpoint, "https://example.r2.cloudflarestorage.com");
-  assert.equal(sent[0].input.Bucket, "defillama-datasets");
-  assert.equal(sent[0].input.Key, "zlib-1.0/tokenlist/coingecko-catalog-v2.json");
 });
 
 test("rejects missing or old catalog without legacy endpoint fallback", async () => {

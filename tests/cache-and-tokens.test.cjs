@@ -62,6 +62,11 @@ function makeMockRes() {
       this.headersSent = true;
       return this;
     },
+    json(body) {
+      this.body = body;
+      this.headersSent = true;
+      return this;
+    },
   };
 }
 
@@ -243,7 +248,7 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
     "src/routes/token-list.ts",
     {
       "../utils/token-catalog": {
-        getCGTokenCatelog: async () => {
+        getCGTokenCatalog: async () => {
           catalogReads++;
           await new Promise((resolve) => setTimeout(resolve, 15));
           return {
@@ -326,6 +331,67 @@ test("getTokenList coalesces cold starts, caches in memory, and serves stale on 
   const refreshed = await tokenListMod.getTokenList();
   assert.equal(refreshed.gecko.ethereum, "https://assets.coingecko.com/eth-v2.png");
   assert.equal(catalogReads, 1);
+
+  // awaitRefresh: true waits for the shared refresh instead of returning the expired in-memory copy.
+  now += 3600 * 1000 + 120_000;
+  redisPayload = Buffer.from(
+    JSON.stringify({
+      tokens: { 1: { "0xeee": "https://assets.coingecko.com/eth-v3.png" } },
+      gecko: { ethereum: "https://assets.coingecko.com/eth-v3.png" },
+      geckoPlatforms: { ethereum: [{ chainId: 1, tokenAddress: "0xeee" }] },
+    }),
+  );
+  const awaitedFresh = await tokenListMod.getTokenList({ awaitRefresh: true });
+  assert.equal(awaitedFresh.gecko.ethereum, "https://assets.coingecko.com/eth-v3.png");
+});
+
+test("fetch-and-store-tokens awaits fresh token list and reports S3 write failures with 500", async () => {
+  let saveShouldSucceed = true;
+  const getTokenListCalls = [];
+  const handler = loadTs(
+    "src/routes/icons/fetch-and-store-tokens.ts",
+    {
+      "../../utils/s3-client": {
+        doesFileExistInS3: async () => false,
+        saveFileToS3: async () => saveShouldSucceed,
+      },
+      "../token-list": {
+        getTokenList: async (opts) => {
+          getTokenListCalls.push(opts);
+          return {
+            tokens: { 1: { "0xabc": "https://assets.coingecko.com/coins/images/1/thumb/a.png" } },
+            gecko: { coinA: "https://assets.coingecko.com/coins/images/2/thumb/b.png" },
+          };
+        },
+      },
+      "../../utils/async-timeout": {
+        fetchBufferWithTimeout: async () => ({
+          buffer: Buffer.from("img"),
+          contentType: "image/png",
+          responseUrl: "https://assets.coingecko.com/coins/images/1/large/a.png",
+          ok: true,
+          status: 200,
+        }),
+      },
+    },
+    { process: { env: { ADMIN_AUTH: "secret" } } },
+  ).default;
+
+  const authReq = { headers: { authorization: "Llama secret" } };
+
+  // Success path: returns 200 with summary and requests awaitRefresh: true.
+  const okRes = makeMockRes();
+  await handler(authReq, okRes);
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual({ ...okRes.body }, { processed: 2, saved: 2, failed: 0 });
+  assert.equal(getTokenListCalls[0].awaitRefresh, true);
+
+  // Opposite edge: S3 write failures return 500 with failure count instead of claiming success.
+  saveShouldSucceed = false;
+  const failRes = makeMockRes();
+  await handler(authReq, failRes);
+  assert.equal(failRes.statusCode, 500);
+  assert.deepEqual({ ...failRes.body }, { processed: 2, saved: 0, failed: 2 });
 });
 
 test("gecko and chain token routes hit Redis cache, honor platform/local tags, and coalesce misses", async () => {

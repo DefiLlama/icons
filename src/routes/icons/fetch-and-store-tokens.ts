@@ -12,56 +12,65 @@ export default async (req: Request, res: Response) => {
   }
 
   try {
-    const tokenList = await getTokenList();
+    const tokenList = await getTokenList({ awaitRefresh: true });
 
     let processed = 0;
+    let saved = 0;
+    let failed = 0;
+
+    const handleToken = async (key: string, imgUrl: string) => {
+      const outcome = await fetchAndSaveTokenImage(key, imgUrl);
+      if (outcome === "saved") saved++;
+      else if (outcome === "failed") failed++;
+
+      processed++;
+      if (processed % 25 === 0) {
+        console.log(`processed ${processed} (saved ${saved}, failed ${failed})`);
+      }
+    };
 
     for (const chain in tokenList.tokens) {
       for (const token in tokenList.tokens[chain]) {
-        const imgUrl = tokenList.tokens[chain][token];
-        await fetchAndSaveTokenImage(`token/${chain}/${token}`, imgUrl);
-
-        processed++;
-        if (processed % 25 === 0) {
-          console.log(`processed ${processed}`);
-        }
+        await handleToken(`token/${chain}/${token}`, tokenList.tokens[chain][token]);
       }
     }
 
     const geckoTokens = tokenList.gecko ?? {};
     for (const geckoId in geckoTokens) {
-      await fetchAndSaveTokenImage(`token/gecko/${geckoId}`, geckoTokens[geckoId]);
-
-      processed++;
-      if (processed % 25 === 0) {
-        console.log(`processed ${processed}`);
-      }
+      await handleToken(`token/gecko/${geckoId}`, geckoTokens[geckoId]);
     }
 
-    return res.status(200).send("success");
+    const summary = { processed, saved, failed };
+    return res.status(failed > 0 ? 500 : 200).json(summary);
   } catch (error: unknown) {
     console.error("[error] [fetch-and-store-tokens]", error);
     return res.status(500).send("ERROR");
   }
 };
 
-const fetchAndSaveTokenImage = async (key: string, imgUrl: string) => {
-  if (!imgUrl.startsWith("https://assets.coingecko.com")) return;
+const fetchAndSaveTokenImage = async (key: string, imgUrl: string): Promise<"saved" | "failed" | "skipped"> => {
+  if (!imgUrl.startsWith("https://assets.coingecko.com")) return "skipped";
 
   const exists = await doesFileExistInS3(key);
-  if (exists) return;
+  if (exists) return "skipped";
 
   const tokenImage = await fetchBufferWithTimeout(imgUrl.replace("/thumb/", "/large/"), TOKEN_IMAGE_FETCH_TIMEOUT_MS);
 
-  if (isValidImage(tokenImage)) {
-    await saveFileToS3({
-      Key: key,
-      Body: tokenImage.buffer,
-      ContentType: tokenImage.contentType || "image/jpeg",
-    });
-
-    console.log(`saved ${imgUrl}`);
+  if (!isValidImage(tokenImage)) {
+    return "skipped";
   }
+
+  const ok = await saveFileToS3({
+    Key: key,
+    Body: tokenImage.buffer,
+    ContentType: tokenImage.contentType || "image/jpeg",
+  });
+  if (!ok) {
+    return "failed";
+  }
+
+  console.log(`saved ${imgUrl}`);
+  return "saved";
 };
 
 const isValidImage = (res: { contentType: string | null; ok: boolean }) => {

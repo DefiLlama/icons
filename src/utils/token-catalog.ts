@@ -30,28 +30,49 @@ type R2PublicConfig = {
   bucket?: string;
 };
 
+const ENV_PREFIXES = ["LLAMA_SDK_", "SDK_", ""] as const;
+
+const readPrefixedEnv = (name: string): string | undefined => {
+  for (const prefix of ENV_PREFIXES) {
+    const value = process.env[`${prefix}${name}`];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+};
+
 function createR2CatalogClient(): { client: S3Client; bucket: string } | null {
   let publicConfig: R2PublicConfig | undefined;
-  const rawConfig = process.env.R2_CONFIG;
-  if (typeof rawConfig === "string" && rawConfig.trim().length > 0) {
+  const rawConfig = readPrefixedEnv("R2_CONFIG");
+  if (rawConfig) {
     const parsed = JSON.parse(rawConfig) as { public?: R2PublicConfig };
     publicConfig = parsed.public;
   }
 
-  const endpoint = publicConfig?.endpoint ?? process.env.R2_ENDPOINT;
-  const accessKeyId = publicConfig?.accessKeyId ?? process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = publicConfig?.secretAccessKey ?? process.env.R2_SECRET_ACCESS_KEY;
-  if (!endpoint || !accessKeyId || !secretAccessKey) {
+  // Select a complete credential set from a single source rather than mixing R2_CONFIG.public with standalone vars.
+  const selected: R2PublicConfig | undefined = publicConfig
+    ? publicConfig
+    : {
+        endpoint: readPrefixedEnv("R2_ENDPOINT"),
+        accessKeyId: readPrefixedEnv("R2_ACCESS_KEY_ID"),
+        secretAccessKey: readPrefixedEnv("R2_SECRET_ACCESS_KEY"),
+      };
+
+  if (!selected.endpoint || !selected.accessKeyId || !selected.secretAccessKey) {
     return null;
   }
 
   return {
     client: new S3Client({
       region: "auto",
-      endpoint: `https://${endpoint.replace(/^https?:\/\//, "")}`,
-      credentials: { accessKeyId, secretAccessKey },
+      endpoint: `https://${selected.endpoint.replace(/^https?:\/\//, "")}`,
+      credentials: {
+        accessKeyId: selected.accessKeyId,
+        secretAccessKey: selected.secretAccessKey,
+      },
     }),
-    bucket: publicConfig?.bucket ?? DEFAULT_DATASET_BUCKET,
+    bucket: selected.bucket ?? DEFAULT_DATASET_BUCKET,
   };
 }
 
@@ -93,7 +114,7 @@ async function fetchRawCatalogPayload(): Promise<string> {
   }
 }
 
-export async function getCGTokenCatelog(): Promise<CoinGeckoCatalog> {
+export async function getCGTokenCatalog(): Promise<CoinGeckoCatalog> {
   const encoded = await fetchRawCatalogPayload();
   const decompressed = await brotliDecompressAsync(Buffer.from(encoded, "base64"));
   const parsed = JSON.parse(decompressed.toString("utf8")) as { llamaWrapped?: Partial<CoinGeckoCatalog> };
