@@ -12,6 +12,9 @@ const redis = new Redis(REDIS_URL, {
   retryStrategy: (retries) => Math.min(retries * 200, 2000),
 });
 const REDIS_TIMEOUT_MS = 1500;
+// Every cached entry gets a finite TTL so Redis stays bounded as a hot cache instead of growing forever.
+export const DEFAULT_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
+const BINARY_CACHE_MAGIC = Buffer.from("ICN1");
 
 const CF_PURGE_CACHE_AUTH = process.env.CF_PURGE_CACHE_AUTH as string;
 const CF_ZONE = process.env.CF_ZONE as string;
@@ -27,28 +30,67 @@ export const sluggify = (input: string) => {
   return slug.replace(/^-+/, "").replace(/-+$/, "");
 };
 
-/**
- * RedisCacheObject is the object stored in Redis
- *
- * @property {string} Body - base64 encoded string of the content, e.g. image, html, etc.
- * @property {string} ContentType - the content type of the content, e.g. image/jpeg, text/html, etc.
- */
 export type RedisCacheObject = {
   Body: string;
   ContentType: string;
 };
 
-export const setCache = async (payload: { Key: string; Body: Buffer; ContentType: string }, ttl?: string | number) => {
-  try {
-    const cacheObject: RedisCacheObject = {
-      Body: payload.Body.toString("base64"),
-      ContentType: payload.ContentType,
-    };
-    if (ttl) {
-      await withTimeout(redis.set(payload.Key, JSON.stringify(cacheObject), "EX", ttl), REDIS_TIMEOUT_MS, "redis set");
-    } else {
-      await withTimeout(redis.set(payload.Key, JSON.stringify(cacheObject)), REDIS_TIMEOUT_MS, "redis set");
+export type CachePayload = {
+  Key: string;
+  Body: Buffer;
+  ContentType: string;
+  Tag?: string;
+};
+
+export const encodeCacheEntry = (body: Buffer, contentType: string, tag?: string): Buffer => {
+  const ctBuf = Buffer.from(contentType, "utf8").subarray(0, 255);
+  const tagBuf = tag ? Buffer.from(tag, "utf8").subarray(0, 255) : Buffer.alloc(0);
+  const header = Buffer.allocUnsafe(6 + ctBuf.length + tagBuf.length);
+  BINARY_CACHE_MAGIC.copy(header, 0);
+  header[4] = ctBuf.length;
+  header[5] = tagBuf.length;
+  ctBuf.copy(header, 6);
+  tagBuf.copy(header, 6 + ctBuf.length);
+  return Buffer.concat([header, body]);
+};
+
+export const decodeCacheEntry = (buf: Buffer): { Body: Buffer; ContentType: string; Tag?: string } => {
+  if (
+    buf.length >= 6 &&
+    buf[0] === BINARY_CACHE_MAGIC[0] &&
+    buf[1] === BINARY_CACHE_MAGIC[1] &&
+    buf[2] === BINARY_CACHE_MAGIC[2] &&
+    buf[3] === BINARY_CACHE_MAGIC[3]
+  ) {
+    const ctLen = buf[4];
+    const tagLen = buf[5];
+    const bodyOffset = 6 + ctLen + tagLen;
+    if (bodyOffset <= buf.length) {
+      const ContentType = buf.toString("utf8", 6, 6 + ctLen);
+      const Tag = tagLen > 0 ? buf.toString("utf8", 6 + ctLen, bodyOffset) : undefined;
+      return { Body: buf.subarray(bodyOffset), ContentType, Tag };
     }
+  }
+
+  // Legacy entries stored JSON-wrapped base64 strings; keep reading them seamlessly.
+  const cacheObject: RedisCacheObject = JSON.parse(buf.toString("utf8"));
+  return {
+    Body: Buffer.from(cacheObject.Body, "base64"),
+    ContentType: cacheObject.ContentType,
+    Tag: undefined,
+  };
+};
+
+export const setCache = async (
+  payload: CachePayload,
+  ttl?: string | number,
+  timeoutMs = REDIS_TIMEOUT_MS,
+) => {
+  try {
+    const encoded = encodeCacheEntry(payload.Body, payload.ContentType, payload.Tag);
+    const parsedTtl = ttl === undefined ? DEFAULT_CACHE_TTL_SECONDS : Number(ttl);
+    const effectiveTtl = Number.isFinite(parsedTtl) && parsedTtl > 0 ? Math.floor(parsedTtl) : DEFAULT_CACHE_TTL_SECONDS;
+    await withTimeout(redis.set(payload.Key, encoded, "EX", effectiveTtl), timeoutMs, "redis set");
     return true;
   } catch (error) {
     console.error("[error] [cache] [failed to set]", payload.Key);
@@ -57,19 +99,27 @@ export const setCache = async (payload: { Key: string; Body: Buffer; ContentType
   }
 };
 
-export const getCache = async (Key: string) => {
+export const getCacheStrict = async (Key: string, timeoutMs = REDIS_TIMEOUT_MS): Promise<CachePayload | null> => {
+  const res = await withTimeout(redis.getBuffer(Key), timeoutMs, "redis get");
+  if (res === null) {
+    return null;
+  }
   try {
-    const res = await withTimeout(redis.get(Key), REDIS_TIMEOUT_MS, "redis get");
-    if (res === null) {
-      return null;
-    }
-    const cacheObject: RedisCacheObject = JSON.parse(res);
-    const payload = {
+    const decoded = decodeCacheEntry(res);
+    return {
       Key,
-      Body: Buffer.from(cacheObject.Body, "base64"),
-      ContentType: cacheObject.ContentType,
+      ...decoded,
     };
-    return payload;
+  } catch (error) {
+    console.error("[error] [cache] [failed to decode]", Key);
+    console.error(error);
+    return null;
+  }
+};
+
+export const getCache = async (Key: string, timeoutMs = REDIS_TIMEOUT_MS): Promise<CachePayload | null> => {
+  try {
+    return await getCacheStrict(Key, timeoutMs);
   } catch (error) {
     console.error("[error] [cache] [failed to get]", Key);
     console.error(error);
@@ -89,6 +139,8 @@ export const deleteCache = async (Key: string) => {
 };
 
 export const purgeCloudflareCache = async (urls: string[]) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
     const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/purge_cache`, {
       method: "POST",
@@ -99,6 +151,7 @@ export const purgeCloudflareCache = async (urls: string[]) => {
       body: JSON.stringify({
         files: urls,
       }),
+      signal: controller.signal,
     });
     const json = await res.json();
     if (json.success) {
@@ -111,6 +164,8 @@ export const purgeCloudflareCache = async (urls: string[]) => {
     console.error("[error] [cache] [failed to purge]", urls);
     console.error(error);
     return false;
+  } finally {
+    clearTimeout(timeout);
   }
 };
 

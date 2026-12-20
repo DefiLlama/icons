@@ -23,7 +23,8 @@ app.disable("x-powered-by");
 Sentry.init({ dsn: process.env.SENTRY_DSN });
 
 app.use(Sentry.Handlers.requestHandler());
-app.use(Sentry.Handlers.errorHandler());
+
+const notFoundIconBuffer = fs.readFileSync("./assets/notfound.png");
 
 const logger = (req: Request, res: Response, next: NextFunction) => {
   const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress;
@@ -67,14 +68,13 @@ app.post("/purge", purgeHandler);
 app.get("/icons/tokens/gecko/:geckoId", geckoTokensHandler);
 app.get("/icons/tokens/:chainId/:tokenAddress", tokensHandler);
 app.get("/icons/notfound", (_: Request, res: Response) => {
-  const buffer = fs.readFileSync("./assets/notfound.png");
   res
     .set({
       "Cache-Control": MAX_AGE_1_YEAR,
       "CDN-Cache-Control": MAX_AGE_1_YEAR,
     })
     .type("image/png")
-    .send(buffer);
+    .send(notFoundIconBuffer);
 });
 app.get("/icons/equities/:country/flag", handleEquityCountryFlagResize);
 app.get("/icons/equities/:country/:ticker", handleEquityImageResize);
@@ -92,6 +92,8 @@ app.all("*", (_: Request, res: Response) => {
     })
     .send("NOT FOUND");
 });
+
+app.use(Sentry.Handlers.errorHandler());
 
 const PORT = process.env.PORT || 3000;
 
