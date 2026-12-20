@@ -6,6 +6,7 @@
   "main": "index.js",
   "scripts": {
     "build": "tsc",
+    "cleanup:originals": "node dist/scripts/cleanup-originals.js",
     "start": "node dist/app.js",
     "test": "node --test tests/*.test.cjs"
   },

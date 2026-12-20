@@ -10,8 +10,6 @@ RUN pnpm install --frozen-lockfile
 
 COPY . .
 
-# Compile at image build time (as root). The runtime user cannot write to /app,
-# so `pnpm start` (whose prestart hook runs tsc) would fail with EACCES.
 RUN pnpm run build
 
 ENV NODE_ENV=production

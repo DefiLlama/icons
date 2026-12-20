@@ -99,6 +99,7 @@ test("cache-client encodes binary with default TTL, decodes legacy JSON+base64, 
   const cacheClient = loadTs("src/utils/cache-client.ts", {
     dotenv: { config() {} },
     ioredis: MockRedis,
+    "./cache-entry": loadTs("src/utils/cache-entry.ts", {}),
     "./s3-client": {
       deleteFileFromS3: async () => true,
     },
@@ -825,4 +826,85 @@ test("fetchBufferWithTimeout enforces maxBytes for both content-length and strea
   assert.equal(okResult.ok, true);
   assert.equal(okResult.status, 200);
   assert.deepEqual(okResult.buffer, Buffer.from([1, 2, 3, 4, 5]));
+});
+
+test("original cleanup verifies both cache formats and only removes unchanged, byte-identical originals", async () => {
+  const codec = loadTs("src/utils/cache-entry.ts", {});
+  const body = Buffer.from([0xff, 0, 0x80, 0x33]);
+  const binary = codec.encodeCacheEntry(body, "image/png");
+  const legacy = Buffer.from(JSON.stringify({ ContentType: "image/png", Body: body.toString("base64") }));
+  const store = new Map([
+    ["token/1/0xabc", binary],
+    ["token/gecko/bitcoin", legacy],
+    ["token/10/missing", binary],
+    ["token/10/different", binary],
+    ["token/10/corrupt", Buffer.from("bad")],
+    ["token/10/invalid-type", Buffer.from(JSON.stringify({ Body: body.toString("base64"), ContentType: 42 }))],
+    ["token/10/tagged", codec.encodeCacheEntry(body, "image/png", "P")],
+    ["token/10/changed", binary],
+    ["icons/tokens/1/0xabc-w-32", binary],
+    ["token/1/extra/path", binary],
+    ["token/list/metadata", binary],
+  ]);
+  const reads = [];
+  const { cleanupOriginals } = loadTs("src/scripts/cleanup-originals.ts", {
+    "dotenv/config": {},
+    ioredis: class {},
+    "../utils/cache-entry": codec,
+    "../utils/s3-client": {
+      async getFileFromS3(key) {
+        reads.push(key);
+        if (key === "token/10/missing") return null;
+        if (key === "token/10/different") return { Body: Buffer.from([1, 2, 3, 4]) };
+        if (key === "token/10/changed") store.set(key, legacy);
+        return { Body: body };
+      },
+    },
+  });
+  const redis = {
+    async scan(cursor, match, pattern) {
+      assert.equal(match, "MATCH");
+      assert.equal(pattern, "token/*");
+      const keys = [...store.keys()];
+      return cursor === "0" ? ["42", keys.slice(2)] : ["0", keys.slice(0, 2)];
+    },
+    async getBuffer(key) {
+      return store.get(key);
+    },
+    async eval(script, numKeys, key, expected) {
+      assert.equal(numKeys, 1);
+      assert.match(script, /redis.call\("GET", KEYS\[1\]\) == ARGV\[1\]/);
+      assert.match(script, /redis.call\("UNLINK", KEYS\[1\]\)/);
+      if (!store.get(key).equals(expected)) return 0;
+      return Number(store.delete(key));
+    },
+  };
+
+  const dry = await cleanupOriginals(redis, false);
+  assert.equal(dry.verified, 3);
+  assert.equal(dry.removed, 0);
+  assert.equal(store.size, 11);
+  assert.deepEqual(reads, [
+    "token/10/missing",
+    "token/10/different",
+    "token/10/changed",
+    "token/1/0xabc",
+    "token/gecko/bitcoin",
+  ]);
+
+  store.set("token/10/changed", binary);
+  const applied = await cleanupOriginals(redis, true);
+  assert.deepEqual({ ...applied }, {
+    checked: 8,
+    verified: 3,
+    removed: 2,
+    unavailable: 1,
+    mismatch: 1,
+    invalid: 3,
+    changed: 1,
+  });
+  assert.equal(store.has("token/1/0xabc"), false);
+  assert.equal(store.has("token/gecko/bitcoin"), false);
+  assert.equal(store.get("token/10/changed"), legacy);
+  assert.equal(store.size, 9);
 });
