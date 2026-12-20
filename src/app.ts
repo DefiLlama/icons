@@ -1,6 +1,5 @@
 import fs from "fs";
 import express, { Request, Response, NextFunction } from "express";
-import * as Sentry from "@sentry/node";
 import { config } from "dotenv";
 config();
 
@@ -16,14 +15,12 @@ import {
   handleRwaAssetImageResize,
 } from "./utils/image-resize";
 import { MAX_AGE_1_YEAR, MAX_AGE_4_HOURS } from "./utils/cache-control-helper";
+import { closeCache } from "./utils/cache-client";
 
 const app = express();
 app.disable("x-powered-by");
 
-Sentry.init({ dsn: process.env.SENTRY_DSN });
-
-app.use(Sentry.Handlers.requestHandler());
-app.use(Sentry.Handlers.errorHandler());
+const notFoundIconBuffer = fs.readFileSync("./assets/notfound.png");
 
 const logger = (req: Request, res: Response, next: NextFunction) => {
   const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress;
@@ -67,14 +64,13 @@ app.post("/purge", purgeHandler);
 app.get("/icons/tokens/gecko/:geckoId", geckoTokensHandler);
 app.get("/icons/tokens/:chainId/:tokenAddress", tokensHandler);
 app.get("/icons/notfound", (_: Request, res: Response) => {
-  const buffer = fs.readFileSync("./assets/notfound.png");
   res
     .set({
       "Cache-Control": MAX_AGE_1_YEAR,
       "CDN-Cache-Control": MAX_AGE_1_YEAR,
     })
     .type("image/png")
-    .send(buffer);
+    .send(notFoundIconBuffer);
 });
 app.get("/icons/equities/:country/flag", handleEquityCountryFlagResize);
 app.get("/icons/equities/:country/:ticker", handleEquityImageResize);
@@ -95,6 +91,22 @@ app.all("*", (_: Request, res: Response) => {
 
 const PORT = process.env.PORT || 3000;
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
 });
+
+let shuttingDown = false;
+const shutdown = (signal: string) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully`);
+  const forceExit = setTimeout(() => process.exit(1), 5000);
+  forceExit.unref();
+  server.close(async () => {
+    await closeCache();
+    process.exit(0);
+  });
+};
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

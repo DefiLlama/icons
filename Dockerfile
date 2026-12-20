@@ -15,7 +15,9 @@ COPY . .
 RUN pnpm run build
 
 ENV NODE_ENV=production
+# Cap glibc malloc arenas so libvips/sharp native allocations don't fragment container RSS.
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 5001
 
 USER node
-CMD ["pnpm", "run", "start"]
+CMD ["node", "dist/app.js"]
