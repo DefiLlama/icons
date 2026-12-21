@@ -28,6 +28,10 @@ Dedicated routes also serve `/icons/equities/<country>/<ticker>`,
 `/icons/equities/<country>/flag`, `/icons/rwa-assets/<slug>`,
 `/icons/tokens/gecko/<id>` and `/icons/tokens/<chainId>/<address>`.
 
+Chain icons: `/icons/chains/rsz_<chain name, lowercased>`, using the name from
+`/v2/chains`; spaces and hyphens both resolve. For example, Jasper Vault is
+`/icons/chains/rsz_jasper vault`.
+
 The service caps each requested dimension (`w`, `h`) at 1024 pixels.
 `fit` defaults to `contain` and also accepts `cover`, `fill`, `inside` and
 `outside`. Output defaults to WebP. Use `format=png` for PNG. Animated GIFs
