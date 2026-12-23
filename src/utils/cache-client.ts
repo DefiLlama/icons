@@ -2,7 +2,8 @@ import { config } from "dotenv";
 config();
 
 import Redis from "ioredis";
-import { saveFileToS3, getFileFromS3, deleteFileFromS3 } from "./s3-client";
+import { decodeCacheEntry, encodeCacheEntry } from "./cache-entry";
+import { deleteFileFromS3 } from "./s3-client";
 import { withTimeout } from "./async-timeout";
 
 const REDIS_URL = process.env.REDIS_URL as string;
@@ -12,6 +13,8 @@ const redis = new Redis(REDIS_URL, {
   retryStrategy: (retries) => Math.min(retries * 200, 2000),
 });
 const REDIS_TIMEOUT_MS = 1500;
+// Every cached entry gets a finite TTL so Redis stays bounded as a hot cache instead of growing forever.
+export const DEFAULT_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 const CF_PURGE_CACHE_AUTH = process.env.CF_PURGE_CACHE_AUTH as string;
 const CF_ZONE = process.env.CF_ZONE as string;
@@ -27,28 +30,23 @@ export const sluggify = (input: string) => {
   return slug.replace(/^-+/, "").replace(/-+$/, "");
 };
 
-/**
- * RedisCacheObject is the object stored in Redis
- *
- * @property {string} Body - base64 encoded string of the content, e.g. image, html, etc.
- * @property {string} ContentType - the content type of the content, e.g. image/jpeg, text/html, etc.
- */
-export type RedisCacheObject = {
-  Body: string;
+export type CachePayload = {
+  Key: string;
+  Body: Buffer;
   ContentType: string;
+  Tag?: string;
 };
 
-export const setCache = async (payload: { Key: string; Body: Buffer; ContentType: string }, ttl?: string | number) => {
+export const setCache = async (
+  payload: CachePayload,
+  ttl?: string | number,
+  timeoutMs = REDIS_TIMEOUT_MS,
+) => {
   try {
-    const cacheObject: RedisCacheObject = {
-      Body: payload.Body.toString("base64"),
-      ContentType: payload.ContentType,
-    };
-    if (ttl) {
-      await withTimeout(redis.set(payload.Key, JSON.stringify(cacheObject), "EX", ttl), REDIS_TIMEOUT_MS, "redis set");
-    } else {
-      await withTimeout(redis.set(payload.Key, JSON.stringify(cacheObject)), REDIS_TIMEOUT_MS, "redis set");
-    }
+    const encoded = encodeCacheEntry(payload.Body, payload.ContentType, payload.Tag);
+    const parsedTtl = ttl === undefined ? DEFAULT_CACHE_TTL_SECONDS : Number(ttl);
+    const effectiveTtl = Number.isFinite(parsedTtl) && parsedTtl > 0 ? Math.floor(parsedTtl) : DEFAULT_CACHE_TTL_SECONDS;
+    await withTimeout(redis.set(payload.Key, encoded, "EX", effectiveTtl), timeoutMs, "redis set");
     return true;
   } catch (error) {
     console.error("[error] [cache] [failed to set]", payload.Key);
@@ -57,19 +55,27 @@ export const setCache = async (payload: { Key: string; Body: Buffer; ContentType
   }
 };
 
-export const getCache = async (Key: string) => {
+export const getCacheStrict = async (Key: string, timeoutMs = REDIS_TIMEOUT_MS): Promise<CachePayload | null> => {
+  const res = await withTimeout(redis.getBuffer(Key), timeoutMs, "redis get");
+  if (res === null) {
+    return null;
+  }
   try {
-    const res = await withTimeout(redis.get(Key), REDIS_TIMEOUT_MS, "redis get");
-    if (res === null) {
-      return null;
-    }
-    const cacheObject: RedisCacheObject = JSON.parse(res);
-    const payload = {
+    const decoded = decodeCacheEntry(res);
+    return {
       Key,
-      Body: Buffer.from(cacheObject.Body, "base64"),
-      ContentType: cacheObject.ContentType,
+      ...decoded,
     };
-    return payload;
+  } catch (error) {
+    console.error("[error] [cache] [failed to decode]", Key);
+    console.error(error);
+    return null;
+  }
+};
+
+export const getCache = async (Key: string, timeoutMs = REDIS_TIMEOUT_MS): Promise<CachePayload | null> => {
+  try {
+    return await getCacheStrict(Key, timeoutMs);
   } catch (error) {
     console.error("[error] [cache] [failed to get]", Key);
     console.error(error);
@@ -88,7 +94,17 @@ export const deleteCache = async (Key: string) => {
   }
 };
 
+export const closeCache = async () => {
+  try {
+    await redis.quit();
+  } catch {
+    redis.disconnect();
+  }
+};
+
 export const purgeCloudflareCache = async (urls: string[]) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
     const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/purge_cache`, {
       method: "POST",
@@ -99,6 +115,7 @@ export const purgeCloudflareCache = async (urls: string[]) => {
       body: JSON.stringify({
         files: urls,
       }),
+      signal: controller.signal,
     });
     const json = await res.json();
     if (json.success) {
@@ -111,53 +128,18 @@ export const purgeCloudflareCache = async (urls: string[]) => {
     console.error("[error] [cache] [failed to purge]", urls);
     console.error(error);
     return false;
-  }
-};
-
-export const saveFileToS3AndCache = async (
-  payload: { Key: string; Body: Buffer; ContentType: string },
-  ttl?: string | number,
-) => {
-  try {
-    const [resS3, resRedis] = await Promise.all([saveFileToS3(payload), setCache(payload, ttl)]);
-    return resS3 && resRedis;
-  } catch (error) {
-    console.error("[error] [cache] [failed to save]", payload.Key);
-    console.error(error);
-    return false;
+  } finally {
+    clearTimeout(timeout);
   }
 };
 
 export const deleteFileFromS3AndCache = async (Key: string) => {
   try {
-    const [resS3, resRedis] = await Promise.all([deleteCache(Key), deleteFileFromS3(Key)]);
+    const [resRedis, resS3] = await Promise.all([deleteCache(Key), deleteFileFromS3(Key)]);
     return resS3 && resRedis;
   } catch (error) {
     console.error("[error] [cache] [failed to delete]", Key);
     console.error(error);
     return false;
-  }
-};
-
-export const getFileFromS3OrCacheBuffer = async (Key: string, ttl?: string | number) => {
-  try {
-    const cache = await getCache(Key);
-    const cachedBuffer = cache?.Body ?? null;
-    if (cachedBuffer !== null) {
-      return cachedBuffer;
-    }
-
-    const file = await getFileFromS3(Key);
-    if (file === null) {
-      return null;
-    }
-    const { Body, ContentType } = file;
-
-    await setCache({ Key, Body, ContentType }, ttl);
-    return Body;
-  } catch (error) {
-    console.error("[error] [cache] [failed to get S3 or redis]", Key);
-    console.error(error);
-    return null;
   }
 };

@@ -1,7 +1,6 @@
-import { getCGTokenCatelog, CoinGeckoCatalog } from "../utils/token-catalog";
-import { Response } from "express";
-import { setCache, getCache } from "../utils/cache-client";
-import { forEveryIntervalOf, ttlForEveryIntervalOf } from "../utils/cache-control-helper";
+import { getCGTokenCatalog, CoinGeckoCatalog } from "../utils/token-catalog";
+import { setCache, getCacheStrict } from "../utils/cache-client";
+import { ttlForEveryIntervalOf } from "../utils/cache-control-helper";
 import { fetchJsonWithTimeout } from "../utils/async-timeout";
 
 export type TokenList = {
@@ -80,9 +79,21 @@ export const geckoChainsMap: { [chain: string]: number } = {
   robinhood: 4663,
 };
 
-export const TOKEN_LIST_CACHE_KEY = "token-list-v6";
-export const GECKO_LOGO_LIST_CACHE_KEY = "token-gecko-logos-v2";
+export const TOKEN_LIST_CACHE_KEY = "token-list-v7";
 const TOKEN_LIST_FETCH_TIMEOUT_MS = 8000;
+const TOKEN_LIST_REDIS_TIMEOUT_MS = 5000;
+const TOKEN_LIST_RETRY_BACKOFF_MS = 60_000;
+const TOKEN_LIST_MIN_MEMORY_TTL_MS = 60_000;
+const TOKEN_LIST_JITTER_MS = 60_000;
+
+type CachedTokenList = {
+  value: TokenList;
+  expiresAt: number;
+};
+
+let memoryTokenList: CachedTokenList | null = null;
+let inFlightTokenList: Promise<TokenList> | null = null;
+let tokenListRetryAfter = 0;
 
 const normalizeLogoUrl = (url: string) => url.replace("coin-images.coingecko.com", "assets.coingecko.com");
 const normalizeGeckoKey = (value: string) => value.trim().toLowerCase();
@@ -96,12 +107,8 @@ const getCatalogLogos = (catalog: CoinGeckoCatalog) => {
   return logos;
 };
 
-export const compileGeckoLogoList = async (): Promise<Record<string, string>> => {
-  return getCatalogLogos(await getCGTokenCatelog());
-};
-
 export const compileTokenList = async (): Promise<TokenList> => {
-  const catalog = await getCGTokenCatelog();
+  const catalog = await getCGTokenCatalog();
   const [uniList, sushiList, ownList] = await Promise.allSettled([
     fetchJsonWithTimeout<any>("https://tokens.uniswap.org/", TOKEN_LIST_FETCH_TIMEOUT_MS),
     fetchJsonWithTimeout<any>("https://token-list.sushi.com/", TOKEN_LIST_FETCH_TIMEOUT_MS),
@@ -232,56 +239,99 @@ export const compileTokenList = async (): Promise<TokenList> => {
   return { tokens: logoDirectory, gecko: geckoLogoDirectory, geckoPlatforms: geckoPlatformDirectory };
 };
 
-export default async (res: Response) => {
+const computeTokenListMemoryExpiry = () => {
+  const intervalMs = ttlForEveryIntervalOf(3600) * 1000;
+  const jitterMs = Math.floor(Math.random() * TOKEN_LIST_JITTER_MS);
+  return Date.now() + Math.max(TOKEN_LIST_MIN_MEMORY_TTL_MS, intervalMs) + jitterMs;
+};
+
+const loadTokenList = async (): Promise<TokenList> => {
+  let cached = null;
+  let redisError: unknown = null;
+
   try {
-    const cached = await getCache(TOKEN_LIST_CACHE_KEY);
-    if (cached) {
-      const { Body, ContentType } = cached;
-      res
-        .status(200)
-        .set({
-          "content-type": ContentType,
-          "Cache-Control": forEveryIntervalOf(3600),
-          "CDN-Cache-Control": forEveryIntervalOf(3600),
-        })
-        .send(Body);
-      return;
-    }
-
-    const tokenList = await compileTokenList();
-    const payload = JSON.stringify(tokenList);
-
-    // convert the payload to a node.js buffer then put into cache using the setCache function
-    const buffer = Buffer.from(payload);
-    await setCache(
-      {
-        Key: TOKEN_LIST_CACHE_KEY,
-        Body: buffer,
-        ContentType: "application/json",
-      },
-      ttlForEveryIntervalOf(3600),
-    );
-
-    res
-      .status(200)
-      .set({
-        "content-type": "application/json",
-        "Cache-Control": forEveryIntervalOf(3600),
-        "CDN-Cache-Control": forEveryIntervalOf(3600),
-      })
-      .send(payload);
-    return;
-  } catch (error: unknown) {
-    console.error(`[error] [token-list]`);
-    console.error(error);
-    res
-      .status(500)
-      .set({
-        "content-type": "application/json",
-        "Cache-Control": "max-age=60, must-revalidate",
-        "CDN-Cache-Control": "max-age=60, must-revalidate",
-      })
-      .send(JSON.stringify({ tokens: {} }));
-    return;
+    cached = await getCacheStrict(TOKEN_LIST_CACHE_KEY, TOKEN_LIST_REDIS_TIMEOUT_MS);
+  } catch (error) {
+    redisError = error;
+    console.error("[error] [token-list] redis read failed", error);
   }
+
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached.Body.toString("utf8")) as TokenList;
+      memoryTokenList = { value: parsed, expiresAt: computeTokenListMemoryExpiry() };
+      tokenListRetryAfter = 0;
+      return parsed;
+    } catch (error) {
+      console.error("[error] [token-list] corrupt cached payload", error);
+    }
+  }
+
+  // On a transient Redis error/timeout while a stale in-memory copy exists, fail the
+  // refresh without stampeding external token-list fetches; SWR callers keep serving stale.
+  if (redisError && memoryTokenList) {
+    tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
+    throw redisError;
+  }
+
+  let compiled: TokenList;
+  try {
+    compiled = await compileTokenList();
+  } catch (error) {
+    tokenListRetryAfter = Date.now() + TOKEN_LIST_RETRY_BACKOFF_MS;
+    throw error;
+  }
+
+  memoryTokenList = { value: compiled, expiresAt: computeTokenListMemoryExpiry() };
+  tokenListRetryAfter = 0;
+
+  const payload = JSON.stringify(compiled);
+  await setCache(
+    {
+      Key: TOKEN_LIST_CACHE_KEY,
+      Body: Buffer.from(payload),
+      ContentType: "application/json",
+    },
+    ttlForEveryIntervalOf(3600),
+    TOKEN_LIST_REDIS_TIMEOUT_MS,
+  );
+
+  return compiled;
+};
+
+export const getTokenList = async ({ awaitRefresh = false } = {}): Promise<TokenList> => {
+  const now = Date.now();
+  if (memoryTokenList && now < memoryTokenList.expiresAt) {
+    return memoryTokenList.value;
+  }
+
+  if (memoryTokenList) {
+    if (!inFlightTokenList && (awaitRefresh || now >= tokenListRetryAfter)) {
+      const refresh = loadTokenList().finally(() => {
+        if (inFlightTokenList === refresh) {
+          inFlightTokenList = null;
+        }
+      });
+      // Attach a handler so background SWR refreshes never trigger unhandledRejection.
+      refresh.catch((error) => {
+        console.error("[error] [token-list] background refresh failed", error);
+      });
+      inFlightTokenList = refresh;
+    }
+    if (awaitRefresh) {
+      return inFlightTokenList!;
+    }
+    return memoryTokenList.value;
+  }
+
+  if (!inFlightTokenList) {
+    const load = loadTokenList().finally(() => {
+      if (inFlightTokenList === load) {
+        inFlightTokenList = null;
+      }
+    });
+    inFlightTokenList = load;
+  }
+
+  return inFlightTokenList;
 };

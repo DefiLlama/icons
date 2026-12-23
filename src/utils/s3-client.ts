@@ -31,13 +31,31 @@ const S3_TIMEOUT_MS = 3000;
 // no local state or directory is maintained, so we don't have to worry about consistency between local and S3.
 // no errors are ever thrown, just simple returns of null or true/false.
 
+const isS3NotFound = (error: unknown) => {
+  const err = error as { Code?: string; name?: string; $metadata?: { httpStatusCode?: number } } | null;
+  return err?.Code === "NoSuchKey" || err?.name === "NoSuchKey" || err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404;
+};
+
+const runWithAbort = async <T>(fn: (abortSignal: AbortSignal) => Promise<T>, label: string): Promise<T> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), S3_TIMEOUT_MS);
+  try {
+    return await withTimeout(fn(controller.signal), S3_TIMEOUT_MS, label);
+  } catch (error) {
+    controller.abort();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 export const doesFileExistInS3 = async (key: string) => {
   try {
     const command = new HeadObjectCommand({ Bucket: S3_BUCKET, Key: key });
-    await withTimeout(S3_CLIENT.send(command), S3_TIMEOUT_MS, "S3 head");
+    await runWithAbort((abortSignal) => S3_CLIENT.send(command, { abortSignal }), "S3 head");
     return true;
   } catch (error) {
-    if ((error as any).Code === "NoSuchKey") {
+    if (isS3NotFound(error)) {
       return false;
     }
     console.error("[error] [S3] [failed to check]", key);
@@ -49,7 +67,7 @@ export const doesFileExistInS3 = async (key: string) => {
 export const saveFileToS3 = async ({ Key, Body, ContentType }: { Key: string; Body?: Buffer; ContentType: string }) => {
   try {
     const command = new PutObjectCommand({ Bucket: S3_BUCKET, Key, Body, ContentType });
-    await withTimeout(S3_CLIENT.send(command), S3_TIMEOUT_MS, "S3 put");
+    await runWithAbort((abortSignal) => S3_CLIENT.send(command, { abortSignal }), "S3 put");
     return true;
   } catch (error) {
     console.error("[error] [S3] [failed to save]", Key);
@@ -59,9 +77,11 @@ export const saveFileToS3 = async ({ Key, Body, ContentType }: { Key: string; Bo
 };
 
 export const getFileFromS3 = async (key: string) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), S3_TIMEOUT_MS * 2);
   try {
     const command = new GetObjectCommand({ Bucket: S3_BUCKET, Key: key });
-    const res = await withTimeout(S3_CLIENT.send(command), S3_TIMEOUT_MS, "S3 get");
+    const res = await withTimeout(S3_CLIENT.send(command, { abortSignal: controller.signal }), S3_TIMEOUT_MS, "S3 get");
     const data = await withTimeout(res.Body?.transformToByteArray() ?? Promise.resolve(undefined), S3_TIMEOUT_MS, "S3 body");
     const ContentType = res.ContentType;
 
@@ -71,19 +91,22 @@ export const getFileFromS3 = async (key: string) => {
 
     return { Body: Buffer.from(data), ContentType };
   } catch (error) {
-    if ((error as any).Code === "NoSuchKey") {
+    controller.abort();
+    if (isS3NotFound(error)) {
       return null;
     }
     console.error("[error] [S3] [failed to get]", key);
     console.error(error);
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 };
 
 export const deleteFileFromS3 = async (key: string) => {
   try {
     const command = new DeleteObjectCommand({ Bucket: S3_BUCKET, Key: key });
-    await withTimeout(S3_CLIENT.send(command), S3_TIMEOUT_MS, "S3 delete");
+    await runWithAbort((abortSignal) => S3_CLIENT.send(command, { abortSignal }), "S3 delete");
     return true;
   } catch (error) {
     console.error("[error] [S3] [failed to delete]", key);
