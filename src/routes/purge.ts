@@ -1,12 +1,12 @@
 import { deleteFileFromS3AndCache, purgeCloudflareCache } from "../utils/cache-client";
 import { Request, Response } from "express";
 import { getCacheKeyFromUrl } from "../utils/image-resize";
+import { isAuthorizedAdmin } from "../utils/admin-auth";
 
 // POST endpoint to purge a given URL from both CDN and redis cache
 export default async (req: Request, res: Response) => {
-  const authorization = req?.headers?.authorization;
-  if (authorization !== "Llama " + process.env.ADMIN_AUTH) {
-    console.error(`[error] [purge] UNAUTHORIZED ${authorization}`);
+  if (!isAuthorizedAdmin(req?.headers?.authorization)) {
+    console.error("[error] [purge] UNAUTHORIZED");
     return res.status(403).send("UNAUTHORIZED");
   }
 
